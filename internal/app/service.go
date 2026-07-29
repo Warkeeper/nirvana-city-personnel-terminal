@@ -85,7 +85,11 @@ func (s *Store) CloseCity(ctx context.Context) (*AppState, error) {
 			WHERE session_opened_at = ? AND canceled_at IS NULL AND hidden_at IS NULL`, now, session.OpenedAt); err != nil {
 			return err
 		}
-		return s.insertAudit(ctx, tx, "city.close", "闭城："+session.Operator, session.Operator, now)
+		if err := s.insertAudit(ctx, tx, "city.close", "闭城："+session.Operator, session.Operator, now); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM idempotency_requests")
+		return err
 	})
 	if err != nil {
 		return nil, err
