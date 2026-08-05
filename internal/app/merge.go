@@ -98,7 +98,21 @@ func (s *Store) MergeWorkbook(ctx context.Context, path string) (*MergeReport, e
 		if err := s.mergeExtensionSheet(ctx, tx, book.Sheets["时长增加记录"], report); err != nil {
 			return err
 		}
-		return nil
+		// The calibration projection supersedes all queued entity projections.
+		// Rename markers are retained because a snapshot cannot express oldCode.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM ncpt_sync_outbox WHERE entity_type <> 'resident_rename'"); err != nil {
+			return err
+		}
+		now := s.nowString()
+		_, err = tx.ExecContext(ctx, `INSERT INTO ncpt_sync_outbox(
+			change_id, entity_type, entity_key, revision, status, attempt_count,
+			next_attempt_at, last_error, created_at, updated_at
+		) VALUES(lower(hex(randomblob(16))), 'calibration', 'current', 1, 'pending', 0, NULL, '', ?, ?)
+		ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+			change_id = lower(hex(randomblob(16))), revision = ncpt_sync_outbox.revision + 1,
+			status = 'pending', attempt_count = 0, next_attempt_at = NULL,
+			last_error = '', updated_at = excluded.updated_at`, now, now)
+		return err
 	})
 	if err != nil {
 		return nil, err

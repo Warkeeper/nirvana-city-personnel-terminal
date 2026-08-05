@@ -22,11 +22,12 @@ import (
 )
 
 type Server struct {
-	store    *Store
-	frontend fs.FS
-	csrf     string
-	shutdown func()
-	stopping atomic.Bool
+	store      *Store
+	frontend   fs.FS
+	csrf       string
+	shutdown   func()
+	syncWorker *NCPTSyncWorker
+	stopping   atomic.Bool
 }
 
 func NewServer(store *Store, frontend fs.FS) *Server {
@@ -39,6 +40,10 @@ func NewServer(store *Store, frontend fs.FS) *Server {
 
 func (s *Server) SetShutdown(fn func()) {
 	s.shutdown = fn
+}
+
+func (s *Server) SetNCPTSyncWorker(worker *NCPTSyncWorker) {
+	s.syncWorker = worker
 }
 
 func (s *Server) Handler() http.Handler {
@@ -64,6 +69,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/export/full-data", s.handleExportData)
 	mux.HandleFunc("/api/v1/export/full.xlsx", s.handleExportXLSX)
 	mux.HandleFunc("/api/v1/cloud/ncpt/sync", s.writeHandler(s.handleNCPTCloudSync))
+	mux.HandleFunc("/api/v1/cloud/ncpt/status", s.handleNCPTSyncStatus)
+	mux.HandleFunc("/api/v1/cloud/ncpt/retry", s.writeHandler(s.handleNCPTSyncRetry))
 	mux.HandleFunc("/api/v1/shutdown", s.writeHandler(s.handleShutdown))
 	mux.HandleFunc("/", s.handleFrontend)
 	return mux
@@ -378,6 +385,36 @@ func (s *Server) handleNCPTCloudSync(w http.ResponseWriter, r *http.Request) {
 	}
 	stats, err := s.store.UploadNCPTSnapshot(r.Context(), in, &http.Client{Timeout: 60 * time.Second})
 	respond(w, stats, err)
+}
+
+func (s *Server) handleNCPTSyncStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	if s.syncWorker == nil {
+		writeJSON(w, http.StatusOK, NCPTAutoSyncStatus{})
+		return
+	}
+	status, err := s.syncWorker.Status(r.Context())
+	respond(w, status, err)
+}
+
+func (s *Server) handleNCPTSyncRetry(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	if s.syncWorker == nil {
+		respond(w, nil, fmt.Errorf("%w: ncpt 自动同步未启用", ErrBadRequest))
+		return
+	}
+	if err := s.syncWorker.Retry(r.Context()); err != nil {
+		respond(w, nil, fmt.Errorf("%w: %v", ErrBadRequest, err))
+		return
+	}
+	status, err := s.syncWorker.Status(r.Context())
+	respond(w, status, err)
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {

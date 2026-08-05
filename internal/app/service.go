@@ -298,6 +298,9 @@ func (s *Store) UpdateResident(ctx context.Context, oldCode, newCode, name, rema
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if err := s.enqueueResidentRenameTx(ctx, tx, oldCode, newCode, now); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO residents(code, name, kind, balance, identity_current, remark, created_at, updated_at)
 			VALUES(?, ?, ?, ?, ?, ?, ?, ?)`, newCode, name, kind, balance, identity, finalRemark, createdAt, now); err != nil {
 			return err

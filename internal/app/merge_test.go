@@ -80,11 +80,13 @@ func TestMergeWorkbookImportsUpdatesAndAvoidsDuplicates(t *testing.T) {
 	assertResident(t, store, "01234", "零号", KindPlayer, -7, "城防部", "初始备注")
 	assertExportRows(t, store, "玩家进出城记录", 1)
 	assertExportRows(t, store, "已取消进出城记录", 1)
+	assertMergeCalibrationOutbox(t, store)
 
 	if _, err := store.MergeWorkbook(context.Background(), path); err != nil {
 		t.Fatal(err)
 	}
 	assertMergeCounts(t, store, 2, 1, 2, 1, 1)
+	assertMergeCalibrationOutbox(t, store)
 
 	updated := writeMergeWorkbook(t, mergeFixture(mergeFixtureOptions{
 		residentName: "零号改名",
@@ -102,6 +104,20 @@ func TestMergeWorkbookImportsUpdatesAndAvoidsDuplicates(t *testing.T) {
 	assertResident(t, store, "01234", "零号改名", KindPlayer, -11, "城防部", "初始备注")
 	assertGoldRecord(t, store, "01234", "流水快照改", -9, "Excel 覆盖备注", true, true)
 	assertSessionNote(t, store, "2026-06-18T09:00:00+08:00", "merge-op", "Excel 覆盖开城备注")
+	assertMergeCalibrationOutbox(t, store)
+}
+
+func assertMergeCalibrationOutbox(t *testing.T, store *Store) {
+	t.Helper()
+	var count int
+	var entityType, entityKey string
+	if err := store.db.QueryRow(`SELECT COUNT(*), MIN(entity_type), MIN(entity_key)
+		FROM ncpt_sync_outbox`).Scan(&count, &entityType, &entityKey); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || entityType != "calibration" || entityKey != "current" {
+		t.Fatalf("merge outbox count=%d type=%q key=%q", count, entityType, entityKey)
+	}
 }
 
 func TestMergeWorkbookImportsNegativeTravelExtensions(t *testing.T) {

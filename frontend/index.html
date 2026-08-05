@@ -1225,6 +1225,27 @@
             :close-on-click-modal="false"
             @closed="resetCloudSyncToken"
     >
+        <el-alert
+                :type="cloudAutoSyncStatusType"
+                :closable="false"
+                show-icon
+                :title="cloudAutoSyncStatusTitle"
+                style="margin-bottom:12px;"
+        >
+            <div v-if="cloudAutoSyncStatus.lastSuccessAt">最近成功：{{ cloudAutoSyncStatus.lastSuccessAt }}</div>
+            <div v-if="cloudAutoSyncStatus.lastError">最近错误：{{ cloudAutoSyncStatus.lastError }}</div>
+            <div v-if="cloudAutoSyncStatus.nextRetryAt">下次重试：{{ cloudAutoSyncStatus.nextRetryAt }}</div>
+            <el-button
+                    v-if="cloudAutoSyncStatus.enabled && (cloudAutoSyncStatus.pending > 0 || cloudAutoSyncStatus.blocked > 0 || cloudAutoSyncStatus.lastError)"
+                    type="text"
+                    size="mini"
+                    :loading="cloudAutoSyncLoading"
+                    @click="retryCloudSync"
+            >立即重试</el-button>
+        </el-alert>
+        <div style="margin-bottom:12px;color:#909399;line-height:1.6;">
+            以下为保留的手工全量上传。自动同步的密码仅从 NCPT 运行环境读取，不会在此显示或保存。
+        </div>
         <el-form label-position="top">
             <el-form-item label="Admin 地址">
                 <el-input

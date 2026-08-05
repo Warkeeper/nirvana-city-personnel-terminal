@@ -15,14 +15,15 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 3
+const schemaVersion = 4
 
 type Store struct {
-	db      *sql.DB
-	dataDir string
-	dbPath  string
-	loc     *time.Location
-	now     func() time.Time
+	db       *sql.DB
+	dataDir  string
+	dbPath   string
+	loc      *time.Location
+	now      func() time.Time
+	syncWake chan struct{}
 }
 
 func OpenStore(ctx context.Context, cfg Config) (*Store, error) {
@@ -47,11 +48,12 @@ func OpenStore(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, err
 	}
 	store := &Store{
-		db:      db,
-		dataDir: cfg.DataDir,
-		dbPath:  dbPath,
-		loc:     loc,
-		now:     cfg.Now,
+		db:       db,
+		dataDir:  cfg.DataDir,
+		dbPath:   dbPath,
+		loc:      loc,
+		now:      cfg.Now,
+		syncWake: make(chan struct{}, 1),
 	}
 	if err := store.configure(ctx); err != nil {
 		db.Close()
@@ -272,7 +274,14 @@ func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
 		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	select {
+	case s.syncWake <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 func (s *Store) nowString() string {

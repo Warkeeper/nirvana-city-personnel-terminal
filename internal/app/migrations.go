@@ -98,6 +98,29 @@ func (s *Store) migrate(ctx context.Context) error {
 				operator TEXT NOT NULL DEFAULT '',
 				created_at TEXT NOT NULL
 			)`,
+			`CREATE TABLE IF NOT EXISTS ncpt_sync_meta (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				source_id TEXT NOT NULL,
+				last_success_at TEXT,
+				last_error TEXT NOT NULL DEFAULT '',
+				last_error_at TEXT,
+				next_retry_at TEXT
+			)`,
+			`CREATE TABLE IF NOT EXISTS ncpt_sync_outbox (
+				sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+				change_id TEXT NOT NULL,
+				entity_type TEXT NOT NULL,
+				entity_key TEXT NOT NULL,
+				previous_key TEXT,
+				revision INTEGER NOT NULL DEFAULT 1,
+				status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'blocked')),
+				attempt_count INTEGER NOT NULL DEFAULT 0,
+				next_attempt_at TEXT,
+				last_error TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				UNIQUE(entity_type, entity_key)
+			)`,
 		}
 		for _, stmt := range tableStmts {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
@@ -132,6 +155,25 @@ func (s *Store) migrate(ctx context.Context) error {
 				return err
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO ncpt_sync_meta(id, source_id)
+			VALUES(1, lower(hex(randomblob(16))))`); err != nil {
+			return err
+		}
+		triggerStmts := []string{
+			outboxTriggerSQL("trg_ncpt_sync_resident_insert", "AFTER INSERT", "residents", "resident", "NEW.code"),
+			outboxTriggerSQL("trg_ncpt_sync_resident_update", "AFTER UPDATE", "residents", "resident", "NEW.code"),
+			outboxTriggerSQL("trg_ncpt_sync_gold_insert", "AFTER INSERT", "gold_records", "gold", "CAST(NEW.id AS TEXT)"),
+			outboxTriggerSQL("trg_ncpt_sync_gold_update", "AFTER UPDATE", "gold_records", "gold", "CAST(NEW.id AS TEXT)"),
+			outboxTriggerSQL("trg_ncpt_sync_travel_insert", "AFTER INSERT", "travel_records", "travel", "CAST(NEW.id AS TEXT)"),
+			outboxTriggerSQL("trg_ncpt_sync_travel_update", "AFTER UPDATE", "travel_records", "travel", "CAST(NEW.id AS TEXT)"),
+			outboxTriggerSQL("trg_ncpt_sync_npc_panel_insert", "AFTER INSERT", "npc_panel_state", "resident", "NEW.resident_code"),
+			outboxTriggerSQL("trg_ncpt_sync_npc_panel_update", "AFTER UPDATE", "npc_panel_state", "resident", "NEW.resident_code"),
+		}
+		for _, stmt := range triggerStmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
 		if current < schemaVersion {
 			if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)", schemaVersion, s.nowString()); err != nil {
 				return err
@@ -139,6 +181,26 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+func outboxTriggerSQL(name, timing, table, entityType, entityKey string) string {
+	return fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %s %s ON %s BEGIN
+		INSERT INTO ncpt_sync_outbox(
+			change_id, entity_type, entity_key, revision, status, attempt_count,
+			next_attempt_at, last_error, created_at, updated_at
+		) VALUES(
+			lower(hex(randomblob(16))), '%s', %s, 1, 'pending', 0,
+			NULL, '', strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'), strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now')
+		)
+		ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+			change_id = lower(hex(randomblob(16))),
+			revision = ncpt_sync_outbox.revision + 1,
+			status = 'pending',
+			attempt_count = 0,
+			next_attempt_at = NULL,
+			last_error = '',
+			updated_at = excluded.updated_at;
+	END`, name, timing, table, entityType, entityKey)
 }
 
 func (s *Store) cleanupDuplicateActiveTravelRecordsTx(ctx context.Context, tx *sql.Tx) error {

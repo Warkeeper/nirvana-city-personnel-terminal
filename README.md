@@ -71,6 +71,24 @@ merge 模式不会启动 HTTP 服务，也不会打开浏览器。它会复用�
 
 居民编号列必须是文本单元格，导入时只 trim 首尾空白；数字型编号单元格会直接报错，避免丢失前导零。`数据库` Sheet 的 `金条余额` 是最终余额，导入金条流水只补历史记录，不重新计算余额。
 
+`--merge` 成功后会在本地待发队列中留下一条当前投影校准标记。下次自动同步时才从正式表读取居民、金条和进出城当前投影；不在 SQLite 中保存一份完整快照。
+
+## Admin 近实时自动同步
+
+启动 NCPT 前配置：
+
+```powershell
+$env:NIRVANA_NCPT_SYNC_ADMIN_BASE_URL="https://nirvana-notes.cn/nirvana-city-admin"
+$env:NIRVANA_NCPT_SYNC_PASSWORD="your_ncpt_upload_password"
+ncpt.exe
+```
+
+每个成功的本地业务事务会在同一 SQLite 事务中追加或合并一条待发投影，提交后由后台发送器立即处理，不等待网络请求完成就向当前操作返回。Admin 确认后会物理删除该待发行；网络中断时按指数退避重试，重启后续传。积压时每批最多 100 笔变更。
+
+本地状态可通过页面的「云端上传」弹窗或 `GET /api/v1/cloud/ncpt/status` 查看，并可用 `POST /api/v1/cloud/ncpt/retry` 立即重试。页面不显示、不保存自动同步密码。永久 4xx 错误会留为 blocked，不会静默丢失；其他无依赖变更仍可继续同步。
+
+升级时不会自动上传旧数据；只同步升级后的操作。离线期间待发队列会临时增长，恢复后行会被删除且 SQLite 可重用释放页；不会定时执行 `VACUUM`。
+
 ## 构建
 
 主包路径是 `./cmd/ncpt`。普通的 `go build ./cmd/ncpt` 会通过 `go:embed` 把 `frontend/` 当前内容直接嵌入二进制，但不会预先检查前端文件。
@@ -128,6 +146,6 @@ SQLite 是唯一业务事实来源。前端所有业务读写都走本机 REST A
 
 ## 当前限制
 
-- 云同步暂缓重构，按钮只提示后续版本处理，不访问远程接口。
+- 保留的手工云端上传仍是全量快照接口；日常操作应使用上述自动增量同步。
 - 浏览器端 Excel 导入已移除；只保留从 SQLite 全量导出 xlsx，以及离线 CLI `--merge` 合并当前 7-Sheet 导出文件。
 - macOS 构建产物未签名，首次运行可能需要用户手动允许。

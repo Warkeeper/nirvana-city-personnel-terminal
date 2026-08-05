@@ -129,8 +129,9 @@ type ncptLoginResponse struct {
 }
 
 type statusError struct {
-	status  int
-	message string
+	status       int
+	remoteStatus int
+	message      string
 }
 
 func (e statusError) Error() string {
@@ -172,11 +173,16 @@ func (s *Store) UploadNCPTSnapshot(ctx context.Context, in NCPTCloudSyncInput, c
 }
 
 func (s *Store) BuildNCPTSyncRequest(ctx context.Context) (NCPTSyncRequest, error) {
+	sourceID, err := s.ncptSourceID(ctx)
+	if err != nil {
+		return NCPTSyncRequest{}, err
+	}
 	request := NCPTSyncRequest{
 		ClientUploadedAt: s.nowString(),
 		Source: map[string]any{
 			"name":          ncptCloudSourceName,
 			"schemaVersion": schemaVersion,
+			"instanceId":    sourceID,
 		},
 		Residents:        []NCPTResidentInput{},
 		GoldRecords:      []NCPTGoldInput{},
@@ -187,7 +193,6 @@ func (s *Store) BuildNCPTSyncRequest(ctx context.Context) (NCPTSyncRequest, erro
 		NPCPanelState:    []NCPTNPCPanelStateInput{},
 	}
 
-	var err error
 	if request.Residents, err = s.ncptResidents(ctx); err != nil {
 		return request, err
 	}
@@ -566,14 +571,14 @@ func postAdminJSON[T any](ctx context.Context, client *http.Client, endpoint, to
 		if message == "" {
 			message = resp.Status
 		}
-		return zero, statusError{status: http.StatusBadGateway, message: operation + " failed: " + message}
+		return zero, statusError{status: http.StatusBadGateway, remoteStatus: resp.StatusCode, message: operation + " failed: " + message}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || envelope.Code != 0 {
 		message := strings.TrimSpace(envelope.Message)
 		if message == "" {
 			message = resp.Status
 		}
-		return zero, statusError{status: http.StatusBadGateway, message: operation + " failed: " + message}
+		return zero, statusError{status: http.StatusBadGateway, remoteStatus: resp.StatusCode, message: operation + " failed: " + message}
 	}
 	if len(envelope.Data) == 0 || bytes.Equal(bytes.TrimSpace(envelope.Data), []byte("null")) {
 		return zero, nil

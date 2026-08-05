@@ -55,12 +55,23 @@ func run() error {
 	defer lock.Release()
 	defer app.RemoveInstanceURL(*dataDir)
 
-	ctx := context.Background()
+	ctx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
 	store, err := app.OpenStore(ctx, app.Config{DataDir: *dataDir})
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	syncWorker := app.NewNCPTSyncWorker(store, app.NCPTAutoSyncConfig{
+		AdminBaseURL: os.Getenv("NIRVANA_NCPT_SYNC_ADMIN_BASE_URL"),
+		Password:     os.Getenv("NIRVANA_NCPT_SYNC_PASSWORD"),
+	}, nil)
+	syncWorker.Start(ctx)
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stopCancel()
+		_ = syncWorker.Stop(stopCtx)
+	}()
 
 	listener, err := listenLocal(defaultListenPort)
 	if err != nil {
@@ -73,6 +84,7 @@ func run() error {
 	}
 
 	serverApp := app.NewServer(store, ncpt.FrontendFS)
+	serverApp.SetNCPTSyncWorker(syncWorker)
 	httpServer := &http.Server{
 		Handler:           serverApp.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,

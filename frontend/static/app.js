@@ -192,7 +192,17 @@
             cloudSyncPassword: '',
             cloudSyncToken: '',
             cloudSyncResult: null,
-            cloudSyncError: ''
+            cloudSyncError: '',
+            cloudAutoSyncLoading: false,
+            cloudAutoSyncStatus: {
+                enabled: false,
+                pending: 0,
+                blocked: 0,
+                lastSuccessAt: '',
+                lastError: '',
+                lastErrorAt: '',
+                nextRetryAt: ''
+            }
         },
         computed: {
             roles() { return this.session.roles || [] },
@@ -265,6 +275,18 @@
             cloudSyncArchivedText() {
                 if (!this.cloudSyncResult) return ''
                 return this.cloudSyncResult.archivedPayload ? '已归档' : '未归档'
+            },
+            cloudAutoSyncStatusType() {
+                if (!this.cloudAutoSyncStatus.enabled || this.cloudAutoSyncStatus.blocked > 0) return 'warning'
+                if (this.cloudAutoSyncStatus.lastError) return 'error'
+                return 'success'
+            },
+            cloudAutoSyncStatusTitle() {
+                const status = this.cloudAutoSyncStatus
+                if (!status.enabled) return '自动同步未启用：请在 NCPT 运行环境配置同步地址和密码'
+                if (status.blocked > 0) return `自动同步有 ${status.blocked} 笔需要处理，另有 ${status.pending || 0} 笔待发送`
+                if (status.pending > 0) return `自动同步正在处理 ${status.pending} 笔待发送变更`
+                return '自动同步正常，当前没有待发送变更'
             }
         },
         methods: {
@@ -1142,12 +1164,34 @@
                 this.cloudSyncResult = null
                 this.cloudSyncError = ''
                 this.cloudSyncVisible = true
+                this.refreshCloudSyncStatus()
             },
             resetCloudSyncToken() {
                 this.cloudSyncToken = ''
                 this.cloudSyncPassword = ''
                 this.cloudSyncResult = null
                 this.cloudSyncError = ''
+            },
+            async refreshCloudSyncStatus() {
+                try {
+                    const status = await this.api('/api/v1/cloud/ncpt/status')
+                    this.cloudAutoSyncStatus = Object.assign({}, this.cloudAutoSyncStatus, status || {})
+                } catch (err) {
+                    this.cloudAutoSyncStatus = Object.assign({}, this.cloudAutoSyncStatus, {lastError: err.message || String(err)})
+                }
+            },
+            async retryCloudSync() {
+                this.cloudAutoSyncLoading = true
+                try {
+                    const status = await this.api('/api/v1/cloud/ncpt/retry', {method: 'POST', body: {}})
+                    this.cloudAutoSyncStatus = Object.assign({}, this.cloudAutoSyncStatus, status || {})
+                    this.$message.success('已要求立即重试自动同步')
+                } catch (err) {
+                    this.$message.error(err.message || String(err))
+                    await this.refreshCloudSyncStatus()
+                } finally {
+                    this.cloudAutoSyncLoading = false
+                }
             },
             async submitCloudSync() {
                 const adminBaseUrl = String(this.cloudSyncAdminBaseUrl || '').trim()
@@ -1168,6 +1212,7 @@
                     this.cloudSyncResult = result || {}
                     this.cloudSyncPassword = ''
                     this.$message.success('云端上传完成')
+                    await this.refreshCloudSyncStatus()
                 } catch (err) {
                     this.cloudSyncError = err.message || String(err)
                     this.$message.error(this.cloudSyncError)
