@@ -864,6 +864,24 @@
             text-decoration: none;
         }
 
+        .resident-gold-state-line {
+            justify-content: space-between;
+            gap: 8px;
+        }
+
+        .resident-out-of-city-control {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            margin-left: auto;
+            white-space: nowrap;
+            font-size: 12px;
+        }
+
+        .resident-out-of-city-label {
+            opacity: .88;
+        }
+
         .resident-name-text,
         .resident-meta-line .meta-link {
             border-radius: 4px;
@@ -1488,35 +1506,23 @@
         </div>
         <el-card>
             <div class="role-buttons">
-                <div
+                <player-resident-card
                         v-for="r in sortedPlayers"
                         :key="r.travelId ? `player-${r.travelId}` : `player-${r.code}`"
-                        class="resident-card"
-                        :style="getResidentCardStyle(r)"
-                        @contextmenu.prevent="openSummary(r)"
-                >
-                    <div class="resident-title">
-                        <strong class="resident-name-edit">
-                            <span class="resident-name-text" title="点击编辑资料和备注" @click.stop="editResidentProfile(r)">{{ displayResidentName(r.name) }}</span>
-                            <span class="resident-code-text">#{{ r.code }}</span>
-                        </strong>
-                        <el-button
-                                class="resident-close-btn"
-                                type="text"
-                                icon="el-icon-close"
-                                @click.stop="hideResidentCard(r)"
-                        ></el-button>
-                    </div>
-                    <div class="resident-meta-line">
-                        <span class="meta-link" @click.stop="openGoldManage(r)">💰 {{ r.balance }}</span>
-                    </div>
-                    <div class="resident-meta-line">
-                        <span class="meta-link" @click.stop="openIdentityManage(r)">{{ r.identityCurrent || '未设置' }}</span>
-                    </div>
-                    <div class="resident-meta-line">
-                        <span class="meta-link" @click.stop="openTimeManage(r)">{{ getLeaveTimeLabel(r) }}</span>
-                    </div>
-                </div>
+                        :role="r"
+                        :card-style="getResidentCardStyle(r)"
+                        :display-name="displayResidentName(r.name)"
+                        :leave-time-label="getLeaveTimeLabel(r)"
+                        :show-close="true"
+                        :out-of-city-updating="isOutOfCityUpdating(r.travelId)"
+                        @profile="editResidentProfile"
+                        @hide="hideResidentCard"
+                        @gold="openGoldManage"
+                        @identity="openIdentityManage"
+                        @time="openTimeManage"
+                        @summary="openSummary"
+                        @out-of-city-change="setTravelOutOfCity"
+                ></player-resident-card>
             </div>
         </el-card>
     </div>
@@ -1528,27 +1534,20 @@
             custom-class="player-profile-dialog"
             @closed="closePlayerProfile"
     >
-        <div
+        <player-resident-card
                 v-if="playerProfileRole"
-                class="resident-card"
-                :style="getResidentCardStyle(playerProfileRole)"
-        >
-            <div class="resident-title">
-                <strong class="resident-name-edit">
-                    <span class="resident-name-text" title="点击编辑资料和备注" @click.stop="editResidentProfile(playerProfileRole)">{{ displayResidentName(playerProfileRole.name) }}</span>
-                    <span class="resident-code-text">#{{ playerProfileRole.code }}</span>
-                </strong>
-            </div>
-            <div class="resident-meta-line">
-                <span class="meta-link" @click.stop="openGoldManage(playerProfileRole)">💰 {{ playerProfileRole.balance }}</span>
-            </div>
-            <div class="resident-meta-line">
-                <span class="meta-link" @click.stop="openIdentityManage(playerProfileRole)">{{ playerProfileRole.identityCurrent || '未设置' }}</span>
-            </div>
-            <div class="resident-meta-line">
-                <span class="meta-link" @click.stop="openTimeManage(playerProfileRole)">{{ getLeaveTimeLabel(playerProfileRole) }}</span>
-            </div>
-        </div>
+                :role="playerProfileRole"
+                :card-style="getResidentCardStyle(playerProfileRole)"
+                :display-name="displayResidentName(playerProfileRole.name)"
+                :leave-time-label="getLeaveTimeLabel(playerProfileRole)"
+                :out-of-city-updating="isOutOfCityUpdating(playerProfileRole.travelId)"
+                @profile="editResidentProfile"
+                @gold="openGoldManage"
+                @identity="openIdentityManage"
+                @time="openTimeManage"
+                @summary="openSummary"
+                @out-of-city-change="setTravelOutOfCity"
+        ></player-resident-card>
     </el-dialog>
 
     <el-dialog

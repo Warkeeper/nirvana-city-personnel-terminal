@@ -77,6 +77,14 @@ func (s *Store) migrate(ctx context.Context) error {
 				occurred_at TEXT NOT NULL,
 				operator TEXT NOT NULL DEFAULT ''
 			)`,
+			`CREATE TABLE IF NOT EXISTS out_of_city_records (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				travel_id INTEGER NOT NULL REFERENCES travel_records(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+				out_at TEXT NOT NULL,
+				return_at TEXT,
+				out_operator TEXT NOT NULL DEFAULT '',
+				return_operator TEXT
+			)`,
 			`CREATE TABLE IF NOT EXISTS npc_panel_state (
 				resident_code TEXT PRIMARY KEY REFERENCES residents(code) ON UPDATE RESTRICT ON DELETE RESTRICT,
 				visible INTEGER NOT NULL,
@@ -149,6 +157,11 @@ func (s *Store) migrate(ctx context.Context) error {
 				ON travel_records(session_opened_at, resident_code)
 				WHERE canceled_at IS NULL AND hidden_at IS NULL`,
 			`CREATE INDEX IF NOT EXISTS idx_travel_extensions_travel ON travel_extensions(travel_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_out_of_city_records_travel_time
+				ON out_of_city_records(travel_id, out_at)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_out_of_city_records_open_unique
+				ON out_of_city_records(travel_id)
+				WHERE return_at IS NULL`,
 		}
 		for _, stmt := range indexStmts {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {

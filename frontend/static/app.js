@@ -86,6 +86,53 @@
 
     if (!ensureOfflineDepsReady()) throw new Error('Offline dependencies missing')
 
+    Vue.component('player-resident-card', {
+        props: {
+            role: {type: Object, required: true},
+            cardStyle: {type: Object, default: () => ({})},
+            displayName: {type: String, default: ''},
+            leaveTimeLabel: {type: String, default: ''},
+            showClose: {type: Boolean, default: false},
+            outOfCityUpdating: {type: Boolean, default: false}
+        },
+        template: `
+            <div class="resident-card" :style="cardStyle" @contextmenu.prevent="$emit('summary', role)">
+                <div class="resident-title">
+                    <strong class="resident-name-edit">
+                        <span class="resident-name-text" title="点击编辑资料和备注" @click.stop="$emit('profile', role)">{{ displayName }}</span>
+                        <span class="resident-code-text">#{{ role.code }}</span>
+                    </strong>
+                    <el-button
+                        v-if="showClose"
+                        class="resident-close-btn"
+                        type="text"
+                        icon="el-icon-close"
+                        @click.stop="$emit('hide', role)"
+                    ></el-button>
+                </div>
+                <div class="resident-meta-line resident-gold-state-line">
+                    <span class="meta-link" @click.stop="$emit('gold', role)">💰 {{ role.balance }}</span>
+                    <span class="resident-out-of-city-control" @click.stop>
+                        <span class="resident-out-of-city-label">出城状态</span>
+                        <el-switch
+                            :value="Boolean(role.outOfCity)"
+                            :disabled="outOfCityUpdating"
+                            aria-label="出城状态"
+                            title="打开表示已出城，关闭表示在城内"
+                            @change="$emit('out-of-city-change', role, $event)"
+                        ></el-switch>
+                    </span>
+                </div>
+                <div class="resident-meta-line">
+                    <span class="meta-link" @click.stop="$emit('identity', role)">{{ role.identityCurrent || '未设置' }}</span>
+                </div>
+                <div class="resident-meta-line">
+                    <span class="meta-link" @click.stop="$emit('time', role)">{{ leaveTimeLabel }}</span>
+                </div>
+            </div>
+        `
+    })
+
     new Vue({
         el: '#app',
         data: {
@@ -153,6 +200,7 @@
             playerSearchResults: [],
             playerProfileVisible: false,
             playerProfileRole: null,
+            outOfCityUpdating: {},
             residentProfileVisible: false,
             residentProfileRole: null,
             residentProfileOriginalName: '',
@@ -409,12 +457,32 @@
             selectPlayerSearchResult(role) { this.openPlayerProfile(role) },
             openPlayerProfile(role) {
                 if (!role) return
-                this.playerProfileRole = role
+                this.playerProfileRole = this.findRoleByCode(role.code) || role
                 this.playerProfileVisible = true
             },
             closePlayerProfile() {
                 this.playerProfileVisible = false
                 this.playerProfileRole = null
+            },
+            isOutOfCityUpdating(travelID) {
+                return Boolean(this.outOfCityUpdating[String(travelID || '')])
+            },
+            async setTravelOutOfCity(role, outOfCity) {
+                const travelID = Number(role && role.travelId)
+                if (!Number.isInteger(travelID) || travelID <= 0) {
+                    return this.$message.error('该居民暂无有效进城记录')
+                }
+                const key = String(travelID)
+                if (this.outOfCityUpdating[key]) return
+                this.$set(this.outOfCityUpdating, key, true)
+                try {
+                    await this.write('/api/v1/travel/out-of-city', {travelId: travelID, outOfCity: Boolean(outOfCity)})
+                    this.$message.success(outOfCity ? '已标记为出城' : '已标记为回城')
+                } catch (err) {
+                    this.$message.error(err.message || err)
+                } finally {
+                    this.$delete(this.outOfCityUpdating, key)
+                }
             },
             npcVisibilityKey(role) {
                 const code = this.normalizeResidentCode(role && role.code)

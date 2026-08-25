@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-var mergeRequiredSheets = []string{
+var mergeLegacySheets = []string{
 	"数据库",
 	"金条流水",
 	"玩家进出城记录",
@@ -20,6 +20,8 @@ var mergeRequiredSheets = []string{
 	"开城记录",
 	"已取消进出城记录",
 }
+
+var mergeRequiredSheets = append(append([]string{}, mergeLegacySheets...), "出城记录")
 
 func MergeSheetNames() []string {
 	out := make([]string, len(mergeRequiredSheets))
@@ -98,6 +100,11 @@ func (s *Store) MergeWorkbook(ctx context.Context, path string) (*MergeReport, e
 		if err := s.mergeExtensionSheet(ctx, tx, book.Sheets["时长增加记录"], report); err != nil {
 			return err
 		}
+		if sheet, ok := book.Sheets["出城记录"]; ok {
+			if err := s.mergeOutOfCityRecords(ctx, tx, sheet, report); err != nil {
+				return err
+			}
+		}
 		// The calibration projection supersedes all queued entity projections.
 		// Rename markers are retained because a snapshot cannot express oldCode.
 		if _, err := tx.ExecContext(ctx, "DELETE FROM ncpt_sync_outbox WHERE entity_type <> 'resident_rename'"); err != nil {
@@ -121,10 +128,10 @@ func (s *Store) MergeWorkbook(ctx context.Context, path string) (*MergeReport, e
 }
 
 func validateMergeWorkbook(book *XLSXWorkbook) error {
-	if err := requireSheets(book, mergeRequiredSheets); err != nil {
+	if err := requireSheets(book, mergeLegacySheets); err != nil {
 		return err
 	}
-	if len(book.Sheets) != len(mergeRequiredSheets) {
+	if len(book.Sheets) != len(mergeLegacySheets) && len(book.Sheets) != len(mergeRequiredSheets) {
 		allowed := map[string]bool{}
 		for _, sheet := range mergeRequiredSheets {
 			allowed[sheet] = true
@@ -138,7 +145,12 @@ func validateMergeWorkbook(book *XLSXWorkbook) error {
 		if len(extras) > 0 {
 			return fmt.Errorf("unsupported workbook format: unexpected sheet(s): %s", strings.Join(extras, ", "))
 		}
-		return fmt.Errorf("unsupported workbook format: expected %d sheet(s), got %d", len(mergeRequiredSheets), len(book.Sheets))
+		return fmt.Errorf("unsupported workbook format: expected %d or %d sheet(s), got %d", len(mergeLegacySheets), len(mergeRequiredSheets), len(book.Sheets))
+	}
+	if len(book.Sheets) == len(mergeRequiredSheets) {
+		if err := requireSheets(book, mergeRequiredSheets); err != nil {
+			return err
+		}
 	}
 	requiredHeaders := map[string][]string{
 		"数据库":      {"姓名", "编号", "金条余额", "常驻居民/城邦居民", "当前身份", "历史身份记录", "备注"},
@@ -148,6 +160,9 @@ func validateMergeWorkbook(book *XLSXWorkbook) error {
 		"时长增加记录":   {"开城时间", "编号", "姓名", "增加分钟", "操作时间", "操作员"},
 		"开城记录":     {"开城时间", "关城时间", "操作员", "备注"},
 		"已取消进出城记录": {"开城时间", "姓名", "编号", "当前身份", "进城时间", "离城时间", "取消时间", "操作员"},
+	}
+	if _, ok := book.Sheets["出城记录"]; ok {
+		requiredHeaders["出城记录"] = []string{"开城时间", "进城时间", "姓名", "编号", "出城时间", "回城时间", "出城操作员", "回城操作员"}
 	}
 	for sheet, headers := range requiredHeaders {
 		if err := requireHeaders(book.Sheets[sheet], headers); err != nil {
@@ -491,6 +506,81 @@ func (s *Store) mergeExtensionSheet(ctx context.Context, tx *sql.Tx, sheet *XLSX
 		} else {
 			report.addUpdated(sheet.Name)
 		}
+	}
+	return nil
+}
+
+func (s *Store) mergeOutOfCityRecords(ctx context.Context, tx *sql.Tx, sheet *XLSXSheet, report *MergeReport) error {
+	for _, row := range sheet.Rows {
+		code, err := requireTextCodeCell(sheet.Name, row, "编号")
+		if err != nil {
+			return err
+		}
+		if err := requireResidentExists(ctx, tx, sheet.Name, row.Index, code); err != nil {
+			return err
+		}
+		sessionOpenedAt, err := parseMergeTime(s, sheet.Name, row, "开城时间", true)
+		if err != nil {
+			return err
+		}
+		enterAt, err := parseMergeTime(s, sheet.Name, row, "进城时间", true)
+		if err != nil {
+			return err
+		}
+		outAt, err := parseMergeTime(s, sheet.Name, row, "出城时间", true)
+		if err != nil {
+			return err
+		}
+		returnAt, err := parseMergeTime(s, sheet.Name, row, "回城时间", false)
+		if err != nil {
+			return err
+		}
+		enterTime, _ := parseDBTime(enterAt, s.loc)
+		outTime, _ := parseDBTime(outAt, s.loc)
+		if outTime.Before(enterTime) {
+			return mergeCellError(sheet.Name, row.Index, "出城时间", "不得早于进城时间")
+		}
+		if returnAt != "" {
+			returnTime, _ := parseDBTime(returnAt, s.loc)
+			if returnTime.Before(outTime) {
+				return mergeCellError(sheet.Name, row.Index, "回城时间", "不得早于出城时间")
+			}
+		}
+
+		var travelID int64
+		err = tx.QueryRowContext(ctx, `SELECT id FROM travel_records
+			WHERE session_opened_at = ? AND resident_code = ? AND enter_at = ?
+			ORDER BY id LIMIT 1`, sessionOpenedAt, code, enterAt).Scan(&travelID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return mergeCellError(sheet.Name, row.Index, "进城时间", "未找到对应的进出城记录")
+		}
+		if err != nil {
+			return err
+		}
+
+		var id int64
+		err = tx.QueryRowContext(ctx, `SELECT id FROM out_of_city_records
+			WHERE travel_id = ? AND out_at = ? ORDER BY id LIMIT 1`, travelID, outAt).Scan(&id)
+		outOperator := textCell(row, "出城操作员")
+		returnOperator := textCell(row, "回城操作员")
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO out_of_city_records(
+				travel_id, out_at, return_at, out_operator, return_operator
+			) VALUES(?, ?, ?, ?, ?)`, travelID, outAt, nullableString(returnAt), outOperator, nullableString(returnOperator)); err != nil {
+				return err
+			}
+			report.addInserted(sheet.Name)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE out_of_city_records
+			SET return_at = ?, out_operator = ?, return_operator = ? WHERE id = ?`,
+			nullableString(returnAt), outOperator, nullableString(returnOperator), id); err != nil {
+			return err
+		}
+		report.addUpdated(sheet.Name)
 	}
 	return nil
 }

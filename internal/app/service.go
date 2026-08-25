@@ -586,6 +586,61 @@ func (s *Store) HideTravel(ctx context.Context, travelID int64) (*AppState, erro
 	return s.State(ctx, "")
 }
 
+func (s *Store) SetTravelOutOfCity(ctx context.Context, travelID int64, outOfCity bool) (*AppState, error) {
+	if travelID <= 0 {
+		return nil, fmt.Errorf("%w: travel id is required", ErrBadRequest)
+	}
+	now := s.nowString()
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		session, err := s.currentSessionTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var name, code string
+		err = tx.QueryRowContext(ctx, `SELECT resident_name_snapshot, resident_code
+			FROM travel_records
+			WHERE id = ? AND session_opened_at = ? AND canceled_at IS NULL AND hidden_at IS NULL`,
+			travelID, session.OpenedAt).Scan(&name, &code)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+
+		var openID int64
+		err = tx.QueryRowContext(ctx, `SELECT id FROM out_of_city_records
+			WHERE travel_id = ? AND return_at IS NULL LIMIT 1`, travelID).Scan(&openID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if outOfCity {
+			if err == nil {
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO out_of_city_records(
+				travel_id, out_at, out_operator
+			) VALUES(?, ?, ?)`, travelID, now, session.Operator); err != nil {
+				return err
+			}
+			return s.insertAudit(ctx, tx, "travel.out_of_city", fmt.Sprintf("城邦居民出城：%s(%s)", name, code), session.Operator, now)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE out_of_city_records
+			SET return_at = ?, return_operator = ?
+			WHERE id = ? AND return_at IS NULL`, now, session.Operator, openID); err != nil {
+			return err
+		}
+		return s.insertAudit(ctx, tx, "travel.return_to_city", fmt.Sprintf("城邦居民回城：%s(%s)", name, code), session.Operator, now)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.State(ctx, "")
+}
+
 func (s *Store) SetNPCVisible(ctx context.Context, code string, visible bool) (*AppState, error) {
 	code = normalizeCode(code)
 	if code == "" {
@@ -1269,7 +1324,8 @@ func (s *Store) loadTravelRoles(ctx context.Context, sessionOpenedAt string) ([]
 	rows, err := s.db.QueryContext(ctx, `SELECT t.id, t.resident_code, t.resident_name_snapshot, t.identity_snapshot,
 		t.enter_at, t.leave_at, t.stay_minutes, t.canceled_at, t.hidden_at,
 		COALESCE(r.name, t.resident_name_snapshot), COALESCE(r.kind, ?), COALESCE(r.balance, 0),
-		COALESCE(r.identity_current, t.identity_snapshot), COALESCE(r.remark, '')
+		COALESCE(r.identity_current, t.identity_snapshot), COALESCE(r.remark, ''),
+		EXISTS(SELECT 1 FROM out_of_city_records o WHERE o.travel_id = t.id AND o.return_at IS NULL)
 		FROM travel_records t
 		LEFT JOIN residents r ON r.code = t.resident_code
 		WHERE t.session_opened_at = ?
@@ -1288,8 +1344,9 @@ func (s *Store) loadTravelRoles(ctx context.Context, sessionOpenedAt string) ([]
 		var name, kind, identity, remark string
 		var balance int64
 		var stayMinutes int
+		var outOfCity int
 		var canceled, hiddenAt sql.NullString
-		if err := rows.Scan(&id, &code, &nameSnapshot, &identitySnapshot, &enterAt, &leaveAt, &stayMinutes, &canceled, &hiddenAt, &name, &kind, &balance, &identity, &remark); err != nil {
+		if err := rows.Scan(&id, &code, &nameSnapshot, &identitySnapshot, &enterAt, &leaveAt, &stayMinutes, &canceled, &hiddenAt, &name, &kind, &balance, &identity, &remark, &outOfCity); err != nil {
 			return nil, nil, nil, err
 		}
 		if canceled.Valid {
@@ -1312,6 +1369,7 @@ func (s *Store) loadTravelRoles(ctx context.Context, sessionOpenedAt string) ([]
 		role.EnterTime = enterAt
 		role.LeaveTime = leaveAt
 		role.StayHours = float64(stayMinutes) / 60.0
+		role.OutOfCity = outOfCity != 0
 		role.TimeIncreaseLog = extensions
 		roles = append(roles, role)
 		codes = append(codes, code)

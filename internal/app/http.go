@@ -63,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/gold/records/", s.writeHandler(s.handleGoldRecordPath))
 	mux.HandleFunc("/api/v1/travel/extensions", s.writeHandler(s.handleExtendTravel))
 	mux.HandleFunc("/api/v1/travel/hide", s.writeHandler(s.handleHideTravel))
+	mux.HandleFunc("/api/v1/travel/out-of-city", s.writeHandler(s.handleTravelOutOfCity))
 	mux.HandleFunc("/api/v1/npc/panel", s.writeHandler(s.handleNPCPanel))
 	mux.HandleFunc("/api/v1/stats/today", s.handleTodayStats)
 	mux.HandleFunc("/api/v1/summary", s.handleSummary)
@@ -307,6 +308,22 @@ func (s *Server) handleHideTravel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state, err := s.store.HideTravel(r.Context(), in.TravelID)
+	respond(w, state, err)
+}
+
+func (s *Server) handleTravelOutOfCity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var in struct {
+		TravelID  int64 `json:"travelId"`
+		OutOfCity bool  `json:"outOfCity"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	state, err := s.store.SetTravelOutOfCity(r.Context(), in.TravelID, in.OutOfCity)
 	respond(w, state, err)
 }
 

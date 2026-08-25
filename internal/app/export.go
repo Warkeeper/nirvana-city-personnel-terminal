@@ -50,6 +50,11 @@ func (s *Store) ExportData(ctx context.Context) (*ExportData, error) {
 	}
 	data.Sheets = append(data.Sheets, sessionSheet)
 	data.Sheets = append(data.Sheets, canceledSheet)
+	outOfCitySheet, err := s.outOfCitySheet(ctx)
+	if err != nil {
+		return nil, err
+	}
+	data.Sheets = append(data.Sheets, outOfCitySheet)
 	return data, nil
 }
 
@@ -165,6 +170,44 @@ func (s *Store) travelSheets(ctx context.Context) (Sheet, Sheet, error) {
 		})
 	}
 	return active, canceled, rows.Err()
+}
+
+func (s *Store) outOfCitySheet(ctx context.Context) (Sheet, error) {
+	sheet := Sheet{
+		Name:    "出城记录",
+		Columns: []string{"开城时间", "进城时间", "姓名", "编号", "出城时间", "回城时间", "出城操作员", "回城操作员"},
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT t.session_opened_at, t.enter_at, t.resident_name_snapshot,
+		t.resident_code, o.out_at, o.return_at, o.out_operator, o.return_operator
+		FROM out_of_city_records o
+		JOIN travel_records t ON t.id = o.travel_id
+		ORDER BY o.out_at ASC, o.id ASC`)
+	if err != nil {
+		return sheet, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sessionOpenedAt, enterAt, name, code, outAt, outOperator string
+		var returnAt, returnOperator sql.NullString
+		if err := rows.Scan(&sessionOpenedAt, &enterAt, &name, &code, &outAt, &returnAt, &outOperator, &returnOperator); err != nil {
+			return sheet, err
+		}
+		returnAtText := ""
+		if returnAt.Valid {
+			returnAtText = s.formatDisplayTime(returnAt.String)
+		}
+		sheet.Rows = append(sheet.Rows, map[string]string{
+			"开城时间":  s.formatDisplayTime(sessionOpenedAt),
+			"进城时间":  s.formatDisplayTime(enterAt),
+			"姓名":    name,
+			"编号":    code,
+			"出城时间":  s.formatDisplayTime(outAt),
+			"回城时间":  returnAtText,
+			"出城操作员": outOperator,
+			"回城操作员": returnOperator.String,
+		})
+	}
+	return sheet, rows.Err()
 }
 
 func (s *Store) identitySheet(ctx context.Context) (Sheet, error) {
@@ -453,6 +496,7 @@ func sortSheetsByRequiredOrder(data *ExportData) {
 		"时长增加记录":   4,
 		"开城记录":     5,
 		"已取消进出城记录": 6,
+		"出城记录":     7,
 	}
 	sort.SliceStable(data.Sheets, func(i, j int) bool {
 		return order[data.Sheets[i].Name] < order[data.Sheets[j].Name]

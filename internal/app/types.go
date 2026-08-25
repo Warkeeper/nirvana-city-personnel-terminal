@@ -67,6 +67,7 @@ type RoleDTO struct {
 	StayHours       float64           `json:"stayHours,omitempty"`
 	EnterTime       string            `json:"enterTime,omitempty"`
 	LeaveTime       string            `json:"leaveTime,omitempty"`
+	OutOfCity       bool              `json:"outOfCity"`
 	TimeIncreaseLog []TimeIncreaseLog `json:"timeIncreaseLogs,omitempty"`
 }
 

@@ -142,6 +142,18 @@ func (e *testEnv) gold(t *testing.T, key, code, typ string, amount int64) AppSta
 	return state
 }
 
+func (e *testEnv) setOutOfCity(t *testing.T, key string, travelID int64, outOfCity bool) AppState {
+	t.Helper()
+	var state AppState
+	status := e.writeJSON(t, http.MethodPost, "/api/v1/travel/out-of-city", map[string]any{
+		"travelId": travelID, "outOfCity": outOfCity,
+	}, key, &state)
+	if status != http.StatusOK {
+		t.Fatalf("set out of city status=%d", status)
+	}
+	return state
+}
+
 func (e *testEnv) searchResidents(t *testing.T, kind, code, name string, limit int) []RoleDTO {
 	t.Helper()
 	var out struct {
@@ -534,6 +546,156 @@ func TestNewSchemaUsesOpenedAtSessionKey(t *testing.T) {
 	assertColumnPresence(t, env.store, "city_sessions", "opened_at", true)
 	assertColumnPresence(t, env.store, "travel_records", "session_id", false)
 	assertColumnPresence(t, env.store, "travel_records", "session_opened_at", true)
+}
+
+func TestOutOfCityStateTracksIndependentCycles(t *testing.T) {
+	env := newTestEnv(t)
+	env.openCity(t, "outing-op")
+	state := env.enterPlayer(t, "outing-enter", "01234", "探险居民", 3)
+	role := findPlayer(t, state, "01234")
+	if role.OutOfCity {
+		t.Fatal("newly entered resident should default to in city")
+	}
+
+	env.now = env.now.Add(5 * time.Minute)
+	state = env.setOutOfCity(t, "outing-out-1", role.TravelID, true)
+	if !findPlayer(t, state, "01234").OutOfCity {
+		t.Fatal("resident was not marked out of city")
+	}
+	state = env.setOutOfCity(t, "outing-out-repeat", role.TravelID, true)
+	if !findPlayer(t, state, "01234").OutOfCity {
+		t.Fatal("repeated out-of-city state changed unexpectedly")
+	}
+	var count int
+	if err := env.store.db.QueryRow(`SELECT COUNT(*) FROM out_of_city_records WHERE travel_id = ?`, role.TravelID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("repeated out-of-city request created %d records", count)
+	}
+
+	env.now = env.now.Add(7 * time.Minute)
+	state = env.setOutOfCity(t, "outing-return-1", role.TravelID, false)
+	if findPlayer(t, state, "01234").OutOfCity {
+		t.Fatal("resident remained out of city after return")
+	}
+	state = env.setOutOfCity(t, "outing-return-repeat", role.TravelID, false)
+	if findPlayer(t, state, "01234").OutOfCity {
+		t.Fatal("repeated in-city state changed unexpectedly")
+	}
+
+	env.now = env.now.Add(3 * time.Minute)
+	state = env.setOutOfCity(t, "outing-out-2", role.TravelID, true)
+	if !findPlayer(t, state, "01234").OutOfCity {
+		t.Fatal("second outing was not opened")
+	}
+	if err := env.store.db.QueryRow(`SELECT COUNT(*) FROM out_of_city_records WHERE travel_id = ?`, role.TravelID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("outing cycles=%d want 2", count)
+	}
+	var audits int
+	if err := env.store.db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE kind IN ('travel.out_of_city', 'travel.return_to_city')`).Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if audits != 3 {
+		t.Fatalf("outing audits=%d want 3 actual transitions", audits)
+	}
+}
+
+func TestOutOfCityOpenRecordSurvivesTravelEnd(t *testing.T) {
+	t.Run("early hide", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.openCity(t, "hide-outing")
+		state := env.enterPlayer(t, "hide-outing-enter", "H-OUT", "城外旅人", 0)
+		travelID := findPlayer(t, state, "H-OUT").TravelID
+		env.setOutOfCity(t, "hide-outing-out", travelID, true)
+		status := env.writeJSON(t, http.MethodPost, "/api/v1/travel/hide", map[string]any{"travelId": travelID}, "hide-outing-hide", &state)
+		if status != http.StatusOK {
+			t.Fatalf("hide status=%d", status)
+		}
+		var open int
+		if err := env.store.db.QueryRow(`SELECT COUNT(*) FROM out_of_city_records WHERE travel_id = ? AND return_at IS NULL`, travelID).Scan(&open); err != nil {
+			t.Fatal(err)
+		}
+		if open != 1 {
+			t.Fatalf("open outing after hide=%d want 1", open)
+		}
+		var errBody map[string]any
+		status = env.writeJSON(t, http.MethodPost, "/api/v1/travel/out-of-city", map[string]any{"travelId": travelID, "outOfCity": false}, "hide-outing-return", &errBody)
+		if status != http.StatusNotFound {
+			t.Fatalf("hidden travel update status=%d body=%v", status, errBody)
+		}
+		env.now = env.now.Add(24 * time.Hour)
+		env.openCity(t, "next-session")
+		state = env.enterPlayer(t, "next-session-enter", "H-OUT", "城外旅人", 0)
+		if findPlayer(t, state, "H-OUT").OutOfCity {
+			t.Fatal("new travel inherited prior open outing")
+		}
+	})
+
+	t.Run("close city", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.openCity(t, "close-outing")
+		state := env.enterPlayer(t, "close-outing-enter", "C-OUT", "闭城旅人", 0)
+		travelID := findPlayer(t, state, "C-OUT").TravelID
+		env.setOutOfCity(t, "close-outing-out", travelID, true)
+		env.closeCity(t, "close-outing-close")
+		var open int
+		if err := env.store.db.QueryRow(`SELECT COUNT(*) FROM out_of_city_records WHERE travel_id = ? AND return_at IS NULL`, travelID).Scan(&open); err != nil {
+			t.Fatal(err)
+		}
+		if open != 1 {
+			t.Fatalf("open outing after close=%d want 1", open)
+		}
+	})
+}
+
+func TestMigrationFromV4AddsOutOfCityStorageAndBackup(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 18, 15, 0, 0, 0, loc)
+	dir := t.TempDir()
+	seed, err := OpenStore(context.Background(), Config{DataDir: dir, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.db.Exec("DROP TABLE out_of_city_records"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.db.Exec("DELETE FROM schema_migrations"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.db.Exec("INSERT INTO schema_migrations(version, applied_at) VALUES(4, ?)", now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := OpenStore(context.Background(), Config{DataDir: dir, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	if got := migrated.SchemaVersion(context.Background()); got != 5 {
+		t.Fatalf("schema version=%d want 5", got)
+	}
+	assertColumnPresence(t, migrated, "out_of_city_records", "travel_id", true)
+	var indexName string
+	if err := migrated.db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_out_of_city_records_open_unique'`).Scan(&indexName); err != nil {
+		t.Fatal(err)
+	}
+	backups, err := filepath.Glob(filepath.Join(dir, "backups", "ncfms-migration-*.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("migration backups=%d want 1", len(backups))
+	}
 }
 
 func TestMigrationDedupesActiveTravelRecordsAndCreatesUniqueIndex(t *testing.T) {
@@ -1118,11 +1280,13 @@ func TestExportDTOAndXLSXSheets(t *testing.T) {
 		t.Fatalf("negative export adjust status=%d", status)
 	}
 	env.gold(t, "gold-export", "01234", GoldAllocate, 2)
+	env.now = env.now.Add(5 * time.Minute)
+	env.setOutOfCity(t, "out-of-city-export", role.TravelID, true)
 	exported, err := env.store.ExportData(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"数据库", "金条流水", "玩家进出城记录", "身份历史", "时长增加记录", "开城记录", "已取消进出城记录"}
+	want := []string{"数据库", "金条流水", "玩家进出城记录", "身份历史", "时长增加记录", "开城记录", "已取消进出城记录", "出城记录"}
 	if len(exported.Sheets) != len(want) {
 		t.Fatalf("sheet count=%d", len(exported.Sheets))
 	}
@@ -1149,6 +1313,13 @@ func TestExportDTOAndXLSXSheets(t *testing.T) {
 	}
 	if got := extensionRow["增加分钟"]; got != "-30" {
 		t.Fatalf("extension minutes = %q", got)
+	}
+	outOfCityRow := firstRow(t, exported, "出城记录")
+	if outOfCityRow["编号"] != "01234" || outOfCityRow["回城时间"] != "" {
+		t.Fatalf("out-of-city export row = %#v", outOfCityRow)
+	}
+	if got := outOfCityRow["出城操作员"]; got != "exporter" {
+		t.Fatalf("out-of-city operator = %q", got)
 	}
 	xlsx, err := XLSXBytes(exported)
 	if err != nil {

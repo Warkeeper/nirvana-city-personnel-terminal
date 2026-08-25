@@ -76,7 +76,7 @@ func TestMergeWorkbookImportsUpdatesAndAvoidsDuplicates(t *testing.T) {
 	if _, err := os.Stat(report.BackupPath); err != nil {
 		t.Fatalf("backup not found: %v", err)
 	}
-	assertMergeCounts(t, store, 2, 1, 2, 1, 1)
+	assertMergeCounts(t, store, 2, 1, 2, 1, 1, 1)
 	assertResident(t, store, "01234", "零号", KindPlayer, -7, "城防部", "初始备注")
 	assertExportRows(t, store, "玩家进出城记录", 1)
 	assertExportRows(t, store, "已取消进出城记录", 1)
@@ -85,7 +85,7 @@ func TestMergeWorkbookImportsUpdatesAndAvoidsDuplicates(t *testing.T) {
 	if _, err := store.MergeWorkbook(context.Background(), path); err != nil {
 		t.Fatal(err)
 	}
-	assertMergeCounts(t, store, 2, 1, 2, 1, 1)
+	assertMergeCounts(t, store, 2, 1, 2, 1, 1, 1)
 	assertMergeCalibrationOutbox(t, store)
 
 	updated := writeMergeWorkbook(t, mergeFixture(mergeFixtureOptions{
@@ -100,7 +100,7 @@ func TestMergeWorkbookImportsUpdatesAndAvoidsDuplicates(t *testing.T) {
 	if _, err := store.MergeWorkbook(context.Background(), updated); err != nil {
 		t.Fatal(err)
 	}
-	assertMergeCounts(t, store, 2, 1, 2, 1, 1)
+	assertMergeCounts(t, store, 2, 1, 2, 1, 1, 1)
 	assertResident(t, store, "01234", "零号改名", KindPlayer, -11, "城防部", "初始备注")
 	assertGoldRecord(t, store, "01234", "流水快照改", -9, "Excel 覆盖备注", true, true)
 	assertSessionNote(t, store, "2026-06-18T09:00:00+08:00", "merge-op", "Excel 覆盖开城备注")
@@ -163,7 +163,7 @@ func TestMergeRejectsZeroTravelExtensionMinutes(t *testing.T) {
 			if _, err := store.MergeWorkbook(context.Background(), path); err == nil {
 				t.Fatal("merge accepted zero extension minutes")
 			}
-			assertMergeCounts(t, store, 0, 0, 0, 0, 0)
+			assertMergeCounts(t, store, 0, 0, 0, 0, 0, 0)
 		})
 	}
 }
@@ -192,6 +192,66 @@ func TestMergeRejectsNumericResidentCodeAndRollsBack(t *testing.T) {
 	}
 	assertRowCount(t, store, "residents", 0)
 	assertRowCount(t, store, "gold_records", 0)
+}
+
+func TestMergeAcceptsLegacySevenSheetsAndOpenOutOfCityRecord(t *testing.T) {
+	t.Run("legacy seven sheets", func(t *testing.T) {
+		store := newMergeStore(t)
+		data := mergeFixture(mergeFixtureOptions{})
+		data.Sheets = data.Sheets[:len(data.Sheets)-1]
+		path := writeMergeWorkbook(t, data)
+		if _, err := store.MergeWorkbook(context.Background(), path); err != nil {
+			t.Fatal(err)
+		}
+		assertRowCount(t, store, "out_of_city_records", 0)
+	})
+
+	t.Run("open outing", func(t *testing.T) {
+		store := newMergeStore(t)
+		data := mergeFixture(mergeFixtureOptions{})
+		sheetByName(data, "出城记录").Rows[0]["回城时间"] = ""
+		sheetByName(data, "出城记录").Rows[0]["回城操作员"] = ""
+		path := writeMergeWorkbook(t, data)
+		if _, err := store.MergeWorkbook(context.Background(), path); err != nil {
+			t.Fatal(err)
+		}
+		var open int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM out_of_city_records WHERE return_at IS NULL`).Scan(&open); err != nil {
+			t.Fatal(err)
+		}
+		if open != 1 {
+			t.Fatalf("open outings=%d want 1", open)
+		}
+		if _, err := store.MergeWorkbook(context.Background(), path); err != nil {
+			t.Fatal(err)
+		}
+		assertRowCount(t, store, "out_of_city_records", 1)
+	})
+}
+
+func TestMergeRejectsInvalidOutOfCityTimes(t *testing.T) {
+	cases := []struct {
+		name       string
+		column     string
+		value      string
+		wantColumn string
+	}{
+		{name: "out before enter", column: "出城时间", value: "2026/6/18 09:59:59", wantColumn: "出城时间"},
+		{name: "return before out", column: "回城时间", value: "2026/6/18 10:29:59", wantColumn: "回城时间"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMergeStore(t)
+			data := mergeFixture(mergeFixtureOptions{})
+			sheetByName(data, "出城记录").Rows[0][tc.column] = tc.value
+			path := writeMergeWorkbook(t, data)
+			_, err := store.MergeWorkbook(context.Background(), path)
+			if err == nil || !strings.Contains(err.Error(), tc.wantColumn) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			assertRowCount(t, store, "out_of_city_records", 0)
+		})
+	}
 }
 
 func TestMergeRollsBackOnResidentTypeConflict(t *testing.T) {
@@ -291,6 +351,10 @@ func mergeFixture(opts mergeFixtureOptions) *ExportData {
 		"开城时间": "2026/6/18 09:00:00", "姓名": "常驻", "编号": "NPC001", "当前身份": "保安部",
 		"进城时间": "2026/6/18 13:00:00", "离城时间": "2026/6/18 14:00:00", "取消时间": "2026/6/18 13:10:00", "操作员": "merge-op",
 	}}
+	sheetByName(data, "出城记录").Rows = []map[string]string{{
+		"开城时间": "2026/6/18 09:00:00", "进城时间": "2026/6/18 10:00:00", "姓名": opts.residentName, "编号": "01234",
+		"出城时间": "2026/6/18 10:30:00", "回城时间": "2026/6/18 11:15:00", "出城操作员": "merge-op", "回城操作员": "merge-op",
+	}}
 	return data
 }
 
@@ -303,6 +367,7 @@ func mergeWorkbookWithResidentRows(rows []map[string]string) *ExportData {
 		{Name: "时长增加记录", Columns: []string{"开城时间", "编号", "姓名", "增加分钟", "操作时间", "操作员"}, Rows: []map[string]string{}},
 		{Name: "开城记录", Columns: []string{"开城时间", "关城时间", "操作员", "备注"}, Rows: []map[string]string{}},
 		{Name: "已取消进出城记录", Columns: []string{"开城时间", "姓名", "编号", "当前身份", "进城时间", "离城时间", "取消时间", "操作员"}, Rows: []map[string]string{}},
+		{Name: "出城记录", Columns: []string{"开城时间", "进城时间", "姓名", "编号", "出城时间", "回城时间", "出城操作员", "回城操作员"}, Rows: []map[string]string{}},
 	}}
 }
 
@@ -387,13 +452,14 @@ func replaceZipText(t *testing.T, input []byte, name string, replace func(string
 	return buf.Bytes()
 }
 
-func assertMergeCounts(t *testing.T, store *Store, residents, gold, travel, identity, extensions int) {
+func assertMergeCounts(t *testing.T, store *Store, residents, gold, travel, identity, extensions, outOfCity int) {
 	t.Helper()
 	assertRowCount(t, store, "residents", residents)
 	assertRowCount(t, store, "gold_records", gold)
 	assertRowCount(t, store, "travel_records", travel)
 	assertRowCount(t, store, "identity_history", identity)
 	assertRowCount(t, store, "travel_extensions", extensions)
+	assertRowCount(t, store, "out_of_city_records", outOfCity)
 }
 
 func assertRowCount(t *testing.T, store *Store, table string, want int) {
