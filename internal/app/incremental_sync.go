@@ -25,6 +25,7 @@ type NCPTChangesRequest struct {
 }
 
 type NCPTChangeInput struct {
+	CompanyProjection
 	ChangeID      string                   `json:"changeId"`
 	Type          string                   `json:"type"`
 	OccurredAt    string                   `json:"occurredAt"`
@@ -330,6 +331,16 @@ func (s *Store) blockedNCPTRenameCodes(ctx context.Context) (map[string]struct{}
 }
 
 func ncptBlockedRenameDependency(change NCPTChangeInput, blockedCodes map[string]struct{}) string {
+	for _, c := range change.Companies {
+		if _, blocked := blockedCodes[c.AccountCode]; blocked {
+			return c.AccountCode
+		}
+	}
+	for _, m := range change.CompanyMembers {
+		if _, blocked := blockedCodes[m.ResidentCode]; blocked {
+			return m.ResidentCode
+		}
+	}
 	for _, resident := range change.Residents {
 		if _, blocked := blockedCodes[normalizeCode(resident.Code)]; blocked {
 			return normalizeCode(resident.Code)
@@ -349,7 +360,7 @@ func ncptBlockedRenameDependency(change NCPTChangeInput, blockedCodes map[string
 }
 
 func (w *NCPTSyncWorker) send(ctx context.Context, changes []NCPTChangeInput) error {
-	sourceID, err := w.store.ncptSourceID(ctx)
+	sourceID, err := ncptSourceID(ctx, w.store.db)
 	if err != nil {
 		return err
 	}
@@ -397,7 +408,7 @@ func (s *Store) pendingNCPTChanges(ctx context.Context, limit int) ([]ncptOutbox
 		COALESCE(previous_key, ''), revision, updated_at, attempt_count
 		FROM ncpt_sync_outbox
 		WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-		ORDER BY sequence ASC LIMIT ?`, time.Now().UTC().Format(time.RFC3339Nano), limit)
+		ORDER BY CASE WHEN entity_type='resident_rename' THEN 0 ELSE 1 END, sequence ASC LIMIT ?`, time.Now().UTC().Format(time.RFC3339Nano), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -418,22 +429,43 @@ func (s *Store) buildNCPTChange(ctx context.Context, entry ncptOutboxEntry) (NCP
 	change := NCPTChangeInput{ChangeID: entry.ChangeID, Type: entry.EntityType, OccurredAt: entry.UpdatedAt}
 	switch entry.EntityType {
 	case "calibration":
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return change, false, err
+		}
+		defer tx.Rollback()
+		change.Residents, err = s.ncptResidents(ctx, tx)
+		if err != nil {
+			return change, false, err
+		}
+		change.GoldRecords, err = s.ncptGoldRecords(ctx, tx)
+		if err != nil {
+			return change, false, err
+		}
+		change.TravelRecords, err = s.ncptTravelRecords(ctx, tx)
+		if err != nil {
+			return change, false, err
+		}
+		change.CompanyProjection, err = loadCompanyProjection(ctx, tx)
+		if err != nil {
+			return change, false, err
+		}
+		return change, true, tx.Commit()
+	case "company":
 		var err error
-		change.Residents, err = s.ncptResidents(ctx)
-		if err != nil {
-			return change, false, err
-		}
-		change.GoldRecords, err = s.ncptGoldRecords(ctx)
-		if err != nil {
-			return change, false, err
-		}
-		change.TravelRecords, err = s.ncptTravelRecords(ctx)
-		if err != nil {
-			return change, false, err
-		}
-		return change, true, nil
+		change.Companies, err = loadCompanies(ctx, s.db, entry.EntityKey)
+		return change, len(change.Companies) > 0, err
+	case "company_member":
+		var err error
+		change.CompanyMembers, err = companyMembers(ctx, s.db, "m.id=?", entry.EntityKey)
+		return change, len(change.CompanyMembers) > 0, err
 	case "resident_rename":
 		change.Rename = &NCPTResidentRenameInput{OldCode: entry.PreviousKey, NewCode: entry.EntityKey}
+		if resident, found, err := s.ncptResidentByCode(ctx, entry.EntityKey); err != nil {
+			return change, false, err
+		} else if found {
+			change.Residents = []NCPTResidentInput{resident}
+		}
 		return change, true, nil
 	case "resident":
 		resident, ok, err := s.ncptResidentByCode(ctx, entry.EntityKey)
@@ -460,6 +492,10 @@ func (s *Store) buildNCPTChange(ctx context.Context, entry ncptOutboxEntry) (NCP
 			return change, false, err
 		}
 		change.TravelRecords = []NCPTTravelInput{record}
+		change.CompanyMembers, err = companyMembers(ctx, s.db, "m.travel_id=?", entry.EntityKey)
+		if err != nil {
+			return change, false, err
+		}
 		if resident, found, err := s.ncptResidentByCode(ctx, code); err != nil {
 			return change, false, err
 		} else if found {
@@ -497,7 +533,7 @@ func (s *Store) ncptResidentByCode(ctx context.Context, code string) (NCPTReside
 		return record, false, err
 	}
 	if record.Kind == KindNPC {
-		visible := s.isNPCVisible(ctx, record.Code)
+		visible := isNPCVisible(ctx, s.db, record.Code)
 		record.Visible = &visible
 	}
 	return record, true, nil
@@ -508,7 +544,7 @@ func (s *Store) ncptGoldByID(ctx context.Context, rawID string) (NCPTGoldInput, 
 	var id, amount, balance int64
 	var affectBalance, voided int
 	err := s.db.QueryRowContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot,
-		record_type, amount, balance_after, remark, affect_balance, voided, operator, occurred_at
+		`+goldTypeSQL+`, amount, balance_after, remark, affect_balance, voided, operator, occurred_at
 		FROM gold_records WHERE id = ?`, rawID).Scan(&id, &record.ResidentCode, &record.ResidentName,
 		&record.Identity, &record.RecordType, &amount, &balance, &record.Remark, &affectBalance,
 		&voided, &record.Operator, &record.OccurredAt)
@@ -581,9 +617,9 @@ func (s *Store) ncptTravelByID(ctx context.Context, rawID string) (NCPTTravelInp
 	return record, record.ResidentCode, err == nil, err
 }
 
-func (s *Store) ncptSourceID(ctx context.Context) (string, error) {
+func ncptSourceID(ctx context.Context, db rowQuerier) (string, error) {
 	var sourceID string
-	err := s.db.QueryRowContext(ctx, "SELECT source_id FROM ncpt_sync_meta WHERE id = 1").Scan(&sourceID)
+	err := db.QueryRowContext(ctx, "SELECT source_id FROM ncpt_sync_meta WHERE id = 1").Scan(&sourceID)
 	return strings.TrimSpace(sourceID), err
 }
 

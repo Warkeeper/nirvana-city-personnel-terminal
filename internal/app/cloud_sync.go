@@ -22,6 +22,7 @@ type NCPTCloudSyncInput struct {
 }
 
 type NCPTSyncRequest struct {
+	CompanyProjection
 	ClientUploadedAt string                   `json:"clientUploadedAt"`
 	Source           map[string]any           `json:"source,omitempty"`
 	Residents        []NCPTResidentInput      `json:"residents"`
@@ -173,7 +174,12 @@ func (s *Store) UploadNCPTSnapshot(ctx context.Context, in NCPTCloudSyncInput, c
 }
 
 func (s *Store) BuildNCPTSyncRequest(ctx context.Context) (NCPTSyncRequest, error) {
-	sourceID, err := s.ncptSourceID(ctx)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return NCPTSyncRequest{}, err
+	}
+	defer tx.Rollback()
+	sourceID, err := ncptSourceID(ctx, tx)
 	if err != nil {
 		return NCPTSyncRequest{}, err
 	}
@@ -193,32 +199,36 @@ func (s *Store) BuildNCPTSyncRequest(ctx context.Context) (NCPTSyncRequest, erro
 		NPCPanelState:    []NCPTNPCPanelStateInput{},
 	}
 
-	if request.Residents, err = s.ncptResidents(ctx); err != nil {
+	if request.Residents, err = s.ncptResidents(ctx, tx); err != nil {
 		return request, err
 	}
-	if request.GoldRecords, err = s.ncptGoldRecords(ctx); err != nil {
+	if request.GoldRecords, err = s.ncptGoldRecords(ctx, tx); err != nil {
 		return request, err
 	}
-	if request.TravelRecords, err = s.ncptTravelRecords(ctx); err != nil {
+	if request.TravelRecords, err = s.ncptTravelRecords(ctx, tx); err != nil {
 		return request, err
 	}
-	if request.IdentityHistory, err = s.ncptIdentityHistory(ctx); err != nil {
+	if request.IdentityHistory, err = s.ncptIdentityHistory(ctx, tx); err != nil {
 		return request, err
 	}
-	if request.CitySessions, err = s.ncptCitySessions(ctx); err != nil {
+	if request.CitySessions, err = s.ncptCitySessions(ctx, tx); err != nil {
 		return request, err
 	}
-	if request.TravelExtensions, err = s.ncptTravelExtensions(ctx); err != nil {
+	if request.TravelExtensions, err = s.ncptTravelExtensions(ctx, tx); err != nil {
 		return request, err
 	}
-	if request.NPCPanelState, err = s.ncptNPCPanelState(ctx); err != nil {
+	if request.NPCPanelState, err = s.ncptNPCPanelState(ctx, tx); err != nil {
 		return request, err
 	}
-	return request, nil
+	request.CompanyProjection, err = loadCompanyProjection(ctx, tx)
+	if err != nil {
+		return request, err
+	}
+	return request, tx.Commit()
 }
 
-func (s *Store) ncptResidents(ctx context.Context) ([]NCPTResidentInput, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT code, name, kind, balance, identity_current, remark, updated_at
+func (s *Store) ncptResidents(ctx context.Context, tx *sql.Tx) ([]NCPTResidentInput, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT code, name, kind, balance, identity_current, remark, updated_at
 		FROM residents ORDER BY kind, code`)
 	if err != nil {
 		return nil, err
@@ -250,7 +260,7 @@ func (s *Store) ncptResidents(ctx context.Context) ([]NCPTResidentInput, error) 
 			UpdatedAt:       updated,
 		}
 		if kind == KindNPC {
-			visible := s.isNPCVisible(ctx, code)
+			visible := isNPCVisible(ctx, tx, code)
 			record.Visible = &visible
 		}
 		out = append(out, record)
@@ -258,8 +268,8 @@ func (s *Store) ncptResidents(ctx context.Context) ([]NCPTResidentInput, error) 
 	return out, rows.Err()
 }
 
-func (s *Store) ncptGoldRecords(ctx context.Context) ([]NCPTGoldInput, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot, record_type,
+func (s *Store) ncptGoldRecords(ctx context.Context, tx *sql.Tx) ([]NCPTGoldInput, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot, `+goldTypeSQL+`,
 		amount, balance_after, remark, affect_balance, voided, operator, occurred_at
 		FROM gold_records ORDER BY occurred_at ASC, id ASC`)
 	if err != nil {
@@ -306,8 +316,8 @@ func (s *Store) ncptGoldRecords(ctx context.Context) ([]NCPTGoldInput, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) ncptTravelRecords(ctx context.Context) ([]NCPTTravelInput, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, session_opened_at, resident_code, resident_name_snapshot, identity_snapshot,
+func (s *Store) ncptTravelRecords(ctx context.Context, tx *sql.Tx) ([]NCPTTravelInput, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, session_opened_at, resident_code, resident_name_snapshot, identity_snapshot,
 		enter_at, leave_at, stay_minutes, canceled_at, hidden_at, hidden_after_leave, operator, created_at
 		FROM travel_records ORDER BY enter_at ASC, id ASC`)
 	if err != nil {
@@ -367,8 +377,8 @@ func (s *Store) ncptTravelRecords(ctx context.Context) ([]NCPTTravelInput, error
 	return out, rows.Err()
 }
 
-func (s *Store) ncptIdentityHistory(ctx context.Context) ([]NCPTIdentityHistory, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity, occurred_at, deleted_at
+func (s *Store) ncptIdentityHistory(ctx context.Context, tx *sql.Tx) ([]NCPTIdentityHistory, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity, occurred_at, deleted_at
 		FROM identity_history ORDER BY occurred_at ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -403,8 +413,8 @@ func (s *Store) ncptIdentityHistory(ctx context.Context) ([]NCPTIdentityHistory,
 	return out, rows.Err()
 }
 
-func (s *Store) ncptCitySessions(ctx context.Context) ([]NCPTCitySessionInput, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT opened_at, closed_at, operator, note FROM city_sessions ORDER BY opened_at ASC")
+func (s *Store) ncptCitySessions(ctx context.Context, tx *sql.Tx) ([]NCPTCitySessionInput, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT opened_at, closed_at, operator, note FROM city_sessions ORDER BY opened_at ASC")
 	if err != nil {
 		return nil, err
 	}
@@ -435,8 +445,8 @@ func (s *Store) ncptCitySessions(ctx context.Context) ([]NCPTCitySessionInput, e
 	return out, rows.Err()
 }
 
-func (s *Store) ncptTravelExtensions(ctx context.Context) ([]NCPTTravelExtension, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT e.id, e.travel_id, t.session_opened_at, t.resident_code, t.resident_name_snapshot,
+func (s *Store) ncptTravelExtensions(ctx context.Context, tx *sql.Tx) ([]NCPTTravelExtension, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT e.id, e.travel_id, t.session_opened_at, t.resident_code, t.resident_name_snapshot,
 		e.added_minutes, e.occurred_at, e.operator
 		FROM travel_extensions e
 		JOIN travel_records t ON t.id = e.travel_id
@@ -476,8 +486,8 @@ func (s *Store) ncptTravelExtensions(ctx context.Context) ([]NCPTTravelExtension
 	return out, rows.Err()
 }
 
-func (s *Store) ncptNPCPanelState(ctx context.Context) ([]NCPTNPCPanelStateInput, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT resident_code, visible, updated_at FROM npc_panel_state ORDER BY resident_code")
+func (s *Store) ncptNPCPanelState(ctx context.Context, tx *sql.Tx) ([]NCPTNPCPanelStateInput, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT resident_code, visible, updated_at FROM npc_panel_state ORDER BY resident_code")
 	if err != nil {
 		return nil, err
 	}

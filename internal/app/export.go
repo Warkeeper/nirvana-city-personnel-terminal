@@ -14,47 +14,61 @@ import (
 )
 
 func (s *Store) ExportData(ctx context.Context) (*ExportData, error) {
-	residents, err := s.loadResidents(ctx)
+	// Keep balances and all sheets at the same committed point in time.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	_, historyTexts, err := s.loadIdentityHistory(ctx)
+	defer tx.Rollback()
+	residents, err := s.loadResidents(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	_, historyTexts, err := s.loadIdentityHistory(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	data := &ExportData{}
 	data.Sheets = append(data.Sheets, s.databaseSheet(residents, historyTexts))
-	goldSheet, err := s.goldSheet(ctx)
+	goldSheet, err := s.goldSheet(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	data.Sheets = append(data.Sheets, goldSheet)
-	travelSheet, canceledSheet, err := s.travelSheets(ctx)
+	travelSheet, canceledSheet, err := s.travelSheets(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	data.Sheets = append(data.Sheets, travelSheet)
-	identitySheet, err := s.identitySheet(ctx)
+	identitySheet, err := s.identitySheet(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	data.Sheets = append(data.Sheets, identitySheet)
-	extensionSheet, err := s.extensionSheet(ctx)
+	extensionSheet, err := s.extensionSheet(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	data.Sheets = append(data.Sheets, extensionSheet)
-	sessionSheet, err := s.sessionSheet(ctx)
+	sessionSheet, err := s.sessionSheet(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	data.Sheets = append(data.Sheets, sessionSheet)
 	data.Sheets = append(data.Sheets, canceledSheet)
-	outOfCitySheet, err := s.outOfCitySheet(ctx)
+	outOfCitySheet, err := s.outOfCitySheet(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	data.Sheets = append(data.Sheets, outOfCitySheet)
+	companySheets, err := s.companySheets(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	data.Sheets = append(data.Sheets, companySheets...)
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return data, nil
 }
 
@@ -81,22 +95,22 @@ func (s *Store) databaseSheet(residents []residentRow, historyTexts map[string][
 	return sheet
 }
 
-func (s *Store) goldSheet(ctx context.Context) (Sheet, error) {
+func (s *Store) goldSheet(ctx context.Context, tx *sql.Tx) (Sheet, error) {
 	sheet := Sheet{
 		Name:    "金条流水",
-		Columns: []string{"时间", "编号", "姓名", "当前身份", "类型", "数量", "操作后余额", "备注", "状态", "操作员"},
+		Columns: []string{"时间", "编号", "姓名", "当前身份", "类型", "数量", "操作后余额", "备注", "状态", "操作员", "转账编号"},
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT occurred_at, resident_code, resident_name_snapshot, identity_snapshot, record_type,
-		amount, balance_after, remark, voided, operator FROM gold_records ORDER BY occurred_at ASC, id ASC`)
+	rows, err := tx.QueryContext(ctx, `SELECT occurred_at, resident_code, resident_name_snapshot, identity_snapshot, `+goldTypeSQL+`,
+		amount, balance_after, remark, voided, operator, transfer_id FROM gold_records ORDER BY occurred_at ASC, id ASC`)
 	if err != nil {
 		return sheet, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var occurred, code, name, identity, typ, remark, operator string
+		var occurred, code, name, identity, typ, remark, operator, transferID string
 		var amount, balance int64
 		var voided int
-		if err := rows.Scan(&occurred, &code, &name, &identity, &typ, &amount, &balance, &remark, &voided, &operator); err != nil {
+		if err := rows.Scan(&occurred, &code, &name, &identity, &typ, &amount, &balance, &remark, &voided, &operator, &transferID); err != nil {
 			return sheet, err
 		}
 		status := "有效"
@@ -111,6 +125,7 @@ func (s *Store) goldSheet(ctx context.Context) (Sheet, error) {
 			"类型":    goldTypeLabel(typ),
 			"数量":    strconv.FormatInt(amount, 10),
 			"操作后余额": strconv.FormatInt(balance, 10),
+			"转账编号":  transferID,
 			"备注":    remark,
 			"状态":    status,
 			"操作员":   operator,
@@ -119,7 +134,7 @@ func (s *Store) goldSheet(ctx context.Context) (Sheet, error) {
 	return sheet, rows.Err()
 }
 
-func (s *Store) travelSheets(ctx context.Context) (Sheet, Sheet, error) {
+func (s *Store) travelSheets(ctx context.Context, tx *sql.Tx) (Sheet, Sheet, error) {
 	active := Sheet{
 		Name:    "玩家进出城记录",
 		Columns: []string{"开城时间", "姓名", "编号", "当前身份", "进城时间", "离城时间", "时长增加记录", "操作员"},
@@ -128,7 +143,7 @@ func (s *Store) travelSheets(ctx context.Context) (Sheet, Sheet, error) {
 		Name:    "已取消进出城记录",
 		Columns: []string{"开城时间", "姓名", "编号", "当前身份", "进城时间", "离城时间", "取消时间", "操作员"},
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, session_opened_at, resident_code, resident_name_snapshot, identity_snapshot,
+	rows, err := tx.QueryContext(ctx, `SELECT id, session_opened_at, resident_code, resident_name_snapshot, identity_snapshot,
 		enter_at, leave_at, canceled_at, operator FROM travel_records ORDER BY enter_at ASC, id ASC`)
 	if err != nil {
 		return active, canceled, err
@@ -154,7 +169,7 @@ func (s *Store) travelSheets(ctx context.Context) (Sheet, Sheet, error) {
 			})
 			continue
 		}
-		extensions, err := s.extensionDisplay(ctx, id)
+		extensions, err := s.extensionDisplay(ctx, tx, id)
 		if err != nil {
 			return active, canceled, err
 		}
@@ -172,12 +187,12 @@ func (s *Store) travelSheets(ctx context.Context) (Sheet, Sheet, error) {
 	return active, canceled, rows.Err()
 }
 
-func (s *Store) outOfCitySheet(ctx context.Context) (Sheet, error) {
+func (s *Store) outOfCitySheet(ctx context.Context, tx *sql.Tx) (Sheet, error) {
 	sheet := Sheet{
 		Name:    "出城记录",
 		Columns: []string{"开城时间", "进城时间", "姓名", "编号", "出城时间", "回城时间", "出城操作员", "回城操作员"},
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT t.session_opened_at, t.enter_at, t.resident_name_snapshot,
+	rows, err := tx.QueryContext(ctx, `SELECT t.session_opened_at, t.enter_at, t.resident_name_snapshot,
 		t.resident_code, o.out_at, o.return_at, o.out_operator, o.return_operator
 		FROM out_of_city_records o
 		JOIN travel_records t ON t.id = o.travel_id
@@ -210,12 +225,12 @@ func (s *Store) outOfCitySheet(ctx context.Context) (Sheet, error) {
 	return sheet, rows.Err()
 }
 
-func (s *Store) identitySheet(ctx context.Context) (Sheet, error) {
+func (s *Store) identitySheet(ctx context.Context, tx *sql.Tx) (Sheet, error) {
 	sheet := Sheet{
 		Name:    "身份历史",
 		Columns: []string{"时间", "编号", "姓名快照", "身份", "状态"},
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT occurred_at, resident_code, resident_name_snapshot, identity, deleted_at
+	rows, err := tx.QueryContext(ctx, `SELECT occurred_at, resident_code, resident_name_snapshot, identity, deleted_at
 		FROM identity_history ORDER BY occurred_at ASC, id ASC`)
 	if err != nil {
 		return sheet, err
@@ -242,12 +257,12 @@ func (s *Store) identitySheet(ctx context.Context) (Sheet, error) {
 	return sheet, rows.Err()
 }
 
-func (s *Store) extensionSheet(ctx context.Context) (Sheet, error) {
+func (s *Store) extensionSheet(ctx context.Context, tx *sql.Tx) (Sheet, error) {
 	sheet := Sheet{
 		Name:    "时长增加记录",
-		Columns: []string{"开城时间", "编号", "姓名", "增加分钟", "操作时间", "操作员"},
+		Columns: []string{"开城时间", "编号", "姓名", "增加分钟", "操作时间", "操作员", "进城时间", "进城取消时间"},
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT t.session_opened_at, t.resident_code, t.resident_name_snapshot, e.added_minutes, e.occurred_at, e.operator
+	rows, err := tx.QueryContext(ctx, `SELECT t.session_opened_at, t.resident_code, t.resident_name_snapshot, e.added_minutes, e.occurred_at, e.operator,t.enter_at,COALESCE(t.canceled_at,'')
 		FROM travel_extensions e
 		JOIN travel_records t ON t.id = e.travel_id
 		ORDER BY e.occurred_at ASC, e.id ASC`)
@@ -256,9 +271,9 @@ func (s *Store) extensionSheet(ctx context.Context) (Sheet, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var sessionOpenedAt, code, name, occurred, operator string
+		var sessionOpenedAt, code, name, occurred, operator, enterAt, canceledAt string
 		var minutes int
-		if err := rows.Scan(&sessionOpenedAt, &code, &name, &minutes, &occurred, &operator); err != nil {
+		if err := rows.Scan(&sessionOpenedAt, &code, &name, &minutes, &occurred, &operator, &enterAt, &canceledAt); err != nil {
 			return sheet, err
 		}
 		sheet.Rows = append(sheet.Rows, map[string]string{
@@ -266,6 +281,7 @@ func (s *Store) extensionSheet(ctx context.Context) (Sheet, error) {
 			"编号":   code,
 			"姓名":   name,
 			"增加分钟": strconv.Itoa(minutes),
+			"进城时间": s.formatDisplayTime(enterAt), "进城取消时间": s.formatDisplayTime(canceledAt),
 			"操作时间": s.formatDisplayTime(occurred),
 			"操作员":  operator,
 		})
@@ -273,12 +289,12 @@ func (s *Store) extensionSheet(ctx context.Context) (Sheet, error) {
 	return sheet, rows.Err()
 }
 
-func (s *Store) sessionSheet(ctx context.Context) (Sheet, error) {
+func (s *Store) sessionSheet(ctx context.Context, tx *sql.Tx) (Sheet, error) {
 	sheet := Sheet{
 		Name:    "开城记录",
 		Columns: []string{"开城时间", "关城时间", "操作员", "备注"},
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT opened_at, closed_at, operator, note FROM city_sessions ORDER BY opened_at ASC")
+	rows, err := tx.QueryContext(ctx, "SELECT opened_at, closed_at, operator, note FROM city_sessions ORDER BY opened_at ASC")
 	if err != nil {
 		return sheet, err
 	}
@@ -303,8 +319,8 @@ func (s *Store) sessionSheet(ctx context.Context) (Sheet, error) {
 	return sheet, rows.Err()
 }
 
-func (s *Store) extensionDisplay(ctx context.Context, travelID int64) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT added_minutes, occurred_at FROM travel_extensions WHERE travel_id = ? ORDER BY occurred_at ASC, id ASC", travelID)
+func (s *Store) extensionDisplay(ctx context.Context, tx *sql.Tx, travelID int64) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT added_minutes, occurred_at FROM travel_extensions WHERE travel_id = ? ORDER BY occurred_at ASC, id ASC", travelID)
 	if err != nil {
 		return nil, err
 	}
@@ -497,6 +513,8 @@ func sortSheetsByRequiredOrder(data *ExportData) {
 		"开城记录":     5,
 		"已取消进出城记录": 6,
 		"出城记录":     7,
+		"公司配置":     8,
+		"公司成员登记":   9,
 	}
 	sort.SliceStable(data.Sheets, func(i, j int) bool {
 		return order[data.Sheets[i].Name] < order[data.Sheets[j].Name]

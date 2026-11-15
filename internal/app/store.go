@@ -15,7 +15,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 5
+const schemaVersion = 7
+
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
 
 type Store struct {
 	db       *sql.DB
@@ -88,6 +92,8 @@ func (s *Store) Close() error {
 
 func sqliteDSN(path string) string {
 	values := url.Values{}
+	// Store transactions perform writes. Acquire the writer lock before reading balances.
+	values.Set("_txlock", "immediate")
 	values.Set("_pragma", "foreign_keys(1)")
 	values.Add("_pragma", "journal_mode(WAL)")
 	values.Add("_pragma", "synchronous(FULL)")

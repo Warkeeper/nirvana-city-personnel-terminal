@@ -2,6 +2,7 @@
     function createDefaultSession() {
         return {
             roles: [],
+            companies: [],
             records: [],
             latestOperation: null,
             sessionStartedAt: new Date().toISOString(),
@@ -16,6 +17,10 @@
     }
 
     const defaultCloudSyncAdminBaseUrl = 'https://nirvana-notes.cn/nirvana-city-admin'
+
+    function createTransferParty(label) {
+        return {label, resident: null, options: [], loading: false, searchID: 0}
+    }
 
     function padDatePart(value) {
         return String(value).padStart(2, '0')
@@ -141,6 +146,15 @@
             csrfToken: '',
             serverStats: {todayEntered: 0, currentInCity: 0, dailyExpense: 0},
             operateVisible: false,
+            goldCompanyName: '', goldSubmitting:false, goldRequest:null,
+            companyConfigVisible:false, companyForm:{}, companyAccounts:[], companySearchID:0, companySaving:false,
+            companyMemberVisible:false, memberForm:{}, companyCandidates:[],
+            companyHistoryVisible:false, companyHistoryRows:[], companyHistorySession:'', historyCompanyName:'',
+            transferVisible: false,
+            transferSubmitting: false,
+            transferParties: [],
+            transferAmount: 1,
+            transferRequest: null,
             identityVisible: false,
             timeVisible: false,
             summaryVisible: false,
@@ -289,8 +303,23 @@
                     .concat(Array.from(groups.keys()).filter(dept => !this.departments.includes(dept)).map(dept => ({department: dept, members: groups.get(dept)})))
             },
             dailyExpense() { return this.serverStats.dailyExpense || 0 },
+            transferProblem() {
+                const [from, to] = this.transferParties
+                if (!from?.resident || !to?.resident) return ''
+                if (from.resident.code === to.resident.code) return '支出人和收入人不能相同'
+                if (!Number.isSafeInteger(this.transferAmount) || this.transferAmount <= 0) return '请输入正整数数量'
+                if (from.resident.balance < this.transferAmount) {
+                    return `支出人当前余额 ${from.resident.balance} 根，还差 ${this.transferAmount - from.resident.balance} 根金条`
+                }
+                return ''
+            },
+            canTransfer() {
+                return this.transferParties.length === 2 && this.transferParties.every(party => party.resident) && !this.transferProblem
+            },
             latestOperationTimeText() { return this.session.latestOperation?.time || '暂无' },
             latestOperationContentText() { return this.session.latestOperation?.content || '暂无' },
+            companyHistorySessions() { return [...new Set(this.companyHistoryRows.map(m => m.sessionOpenedAt))] },
+            selectedCompanyTraveler() { return this.companyCandidates.find(p => p.travelId===this.memberForm.travelId) },
             needsImport() { return !this.session.currentSession },
             identityDepartmentOptions() {
                 return this.departments.filter(dept => dept !== '自由人')
@@ -554,6 +583,46 @@
                 this.ledgerError = ''
                 this.ledgerVisible = true
                 this.$nextTick(() => this.loadLedger(1))
+            },
+            openGoldTransfer() {
+                this.transferParties = [createTransferParty('支出人'), createTransferParty('收入人')]
+                this.transferAmount = 1
+                this.transferRequest = null
+                this.transferVisible = true
+            },
+            async searchTransferParty(party, input) {
+                const query = input.trim()
+                const searchID = ++party.searchID
+                party.options = []
+                party.loading = Boolean(query)
+                if (!query) return
+                try {
+                    const residents = await this.searchResidents({q: query, limit: 10})
+                    if (party.searchID === searchID) party.options = residents
+                } catch (err) {
+                    if (party.searchID === searchID) this.$message.error(err.message)
+                } finally {
+                    if (party.searchID === searchID) party.loading = false
+                }
+            },
+            async submitTransfer() {
+                if (this.transferSubmitting || !this.canTransfer) return
+                const [from, to] = this.transferParties
+                const payload = {fromCode: from.resident.code, toCode: to.resident.code, amount: this.transferAmount}
+                const signature = JSON.stringify(payload)
+                if (this.transferRequest?.signature !== signature) {
+                    this.transferRequest = {signature, key: this.idempotencyKey()}
+                }
+                this.transferSubmitting = true
+                try {
+                    await this.write('/api/v1/gold/transfers', payload, {idempotencyKey: this.transferRequest.key})
+                    this.transferVisible = false
+                    this.$message.success('转账成功，已生成取出和存入两笔流水')
+                } catch (err) {
+                    this.$message.error(err.message)
+                } finally {
+                    this.transferSubmitting = false
+                }
             },
             openMaintenanceLedger() {
                 if (!this.maintenanceSelectedRole) return this.$message.warning('请先选择居民')
@@ -1111,7 +1180,78 @@
                 if (!this.currentRole.timeIncreaseLogs) this.$set(this.currentRole, 'timeIncreaseLogs', [])
                 if (this.currentRole.remark == null) this.$set(this.currentRole, 'remark', '')
             },
+            companyHours(minutes) {
+                return minutes == null ? '未填写' : Number((minutes / 60).toFixed(2)) + ' 小时'
+            },
+            openCompanyConfig(c) {
+                this.companyAccounts = []
+                this.companyForm = c ? {id:c.id, name:c.name, accountName:c.accountName, accountCode:c.accountCode, enabled:c.enabled}
+                    : {id:'', name:'', accountCode:'', enabled:true}
+                this.companyConfigVisible = true
+            },
+            async searchCompanyAccounts(q) {
+                const request = ++this.companySearchID
+                try {
+                    const rows = q.trim() ? await this.searchResidents({kind:'npc', q, limit:30}) : []
+                    if (request === this.companySearchID) this.companyAccounts = rows
+                } catch (err) { this.$message.error(err.message) }
+            },
+            async saveCompany() {
+                const {id, name, accountCode, enabled} = this.companyForm
+                if (!name || !accountCode) return this.$message.warning('请填写公司名称并选择账户')
+                if (this.companySaving) return
+                this.companySaving = true
+                try {
+                    await this.write('/api/v1/companies', {id, name, accountCode, enabled})
+                    this.companyConfigVisible = false
+                } catch (err) { this.$message.error(err.message) }
+                finally { this.companySaving = false }
+            },
+            async openCompanyMember(c, m) {
+                try {
+                    const candidates = m ? [{travelId:m.travelId, code:m.residentCode, name:m.residentName, enterTime:m.enterAt, stayHours:m.stayMinutes/60}]
+                        : await this.api('/api/v1/companies/candidates')
+                    this.companyCandidates = m ? candidates : candidates.filter(p => !c.members.some(row => !row.canceled && row.residentCode === p.code))
+                    this.memberForm = {companyId:c.id, companyName:c.name, id:m?.id || '', travelId:m?.travelId || null,
+                        hours:m?.workMinutes == null ? '' : String(Number((m.workMinutes/60).toFixed(4)))}
+                    this.companyMemberVisible = true
+                } catch (err) { this.$message.error(err.message) }
+            },
+            async saveCompanyMember() {
+                const {companyId, id, travelId, hours} = this.memberForm
+                if (!travelId) return this.$message.warning('请选择本场进城居民')
+                const minutes = hours === '' ? null : Math.round(Number(hours) * 60)
+                if (minutes !== null && (!Number.isSafeInteger(minutes) || Number(hours) < 0)) return this.$message.warning('请输入有效的非负工时')
+                if (this.companySaving) return
+                this.companySaving = true
+                try {
+                    await this.write('/api/v1/companies/members', {companyId, id, travelId, workMinutes:minutes})
+                    this.companyMemberVisible = false
+                } catch (err) { this.$message.error(err.message) }
+                finally { this.companySaving = false }
+            },
+            async removeCompanyMember(c, m) {
+                try {
+                    await this.$confirm('撤销 '+m.residentName+' 在 '+c.name+' 的本场登记？', '撤销登记')
+                    await this.write('/api/v1/companies/members', {companyId:c.id, id:m.id, travelId:m.travelId, remove:true})
+                } catch (err) { if (err !== 'cancel' && err !== 'close') this.$message.error(err.message) }
+            },
+            async openCompanyHistory(c) {
+                try {
+                    this.companyHistoryRows = await this.api('/api/v1/companies/history?'+new URLSearchParams({companyId:c.id}))
+                    this.companyHistorySession = this.companyHistoryRows[0]?.sessionOpenedAt || ''
+                    this.historyCompanyName = c.name
+                    this.companyHistoryVisible = true
+                } catch (err) { this.$message.error(err.message) }
+            },
+            openCompanyGold(c, type) {
+                this.openGoldManage({name:c.accountName, code:c.accountCode, balance:c.balance, type:'npc'})
+                this.goldCompanyName = c.name
+                this.operateType = type
+            },
             openGoldManage(r) {
+                this.goldCompanyName = ''
+                this.goldRequest = null
                 this.ensureResidentFields(r)
                 this.operateType = 'allocate'
                 this.operateAmount = 2
@@ -1196,28 +1336,37 @@
                 const amount = Number(this.operateAmount || 0)
                 if (!this.currentRole) return
                 const code = this.normalizeResidentCode(this.currentRole.code)
-                if (!Number.isFinite(amount) || amount <= 0) return this.$message.warning('请输入有效数量')
+                if (!Number.isSafeInteger(amount) || amount <= 0) return this.$message.warning('请输入有效的正整数数量')
+                if (this.goldSubmitting) return
+                this.goldSubmitting = true
                 try {
-                    await this.write('/api/v1/gold/records', {
+                    const payload = {
                         code: this.currentRole.code,
                         type,
                         amount,
                         remark: this.operateRemark,
                         allocateCategory: this.allocateCategory,
                         allocateReason: this.allocateCustomReason
-                    })
+                    }
+                    const signature = JSON.stringify(payload)
+                    if (this.goldRequest?.signature !== signature) this.goldRequest = {signature, key:this.idempotencyKey()}
+                    await this.write('/api/v1/gold/records', payload, {idempotencyKey:this.goldRequest.key})
                     await this.refreshMaintenanceSelectedByCode(code)
                     this.operateVisible = false
                     this.$message.success('金条业务已记录')
                 } catch (err) {
                     this.$message.error(err.message)
-                }
+                } finally { this.goldSubmitting = false }
             },
             async voidRecord(r) {
                 try {
-                    await this.$confirm('该操作将作废这条记录，并回退对应金额，是否继续？', '确认作废', {confirmButtonText: '确定作废', cancelButtonText: '取消', type: 'warning', distinguishCancelAndClose: true})
+                    const message = r.transferId
+                        ? `${r.remark}。两笔流水将一起作废，金条从收入人扣回并退还支出人。收入人扣回后可能出现负余额。`
+                        : '该操作将作废这条记录，并回退对应金额，是否继续？'
+                    await this.$confirm(message, r.transferId ? '确认作废整笔转账' : '确认作废', {confirmButtonText: '确定作废', cancelButtonText: '取消', type: 'warning', distinguishCancelAndClose: true})
                     await this.write(`/api/v1/gold/records/${r.id}/void`, {})
-                    this.$message.success('流水已作废')
+                    if (this.ledgerVisible) await this.loadLedger(this.ledgerPage)
+                    this.$message.success(r.transferId ? '两笔转账流水已作废' : '流水已作废')
                 } catch (err) {
                     if (err !== 'cancel' && err !== 'close') this.$message.error(err.message || err)
                 }

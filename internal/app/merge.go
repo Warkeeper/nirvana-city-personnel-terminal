@@ -21,7 +21,8 @@ var mergeLegacySheets = []string{
 	"已取消进出城记录",
 }
 
-var mergeRequiredSheets = append(append([]string{}, mergeLegacySheets...), "出城记录")
+var mergeEightSheets = append(append([]string{}, mergeLegacySheets...), "出城记录")
+var mergeRequiredSheets = append(append([]string{}, mergeEightSheets...), "公司配置", "公司成员登记")
 
 func MergeSheetNames() []string {
 	out := make([]string, len(mergeRequiredSheets))
@@ -88,13 +89,18 @@ func (s *Store) MergeWorkbook(ctx context.Context, path string) (*MergeReport, e
 		if err := s.mergeIdentityHistory(ctx, tx, book.Sheets["身份历史"], report); err != nil {
 			return err
 		}
+		if sheet := book.Sheets["公司配置"]; sheet != nil {
+			if err := s.mergeCompanies(ctx, tx, sheet, report); err != nil {
+				return err
+			}
+		}
 		if err := s.mergeGoldRecords(ctx, tx, book.Sheets["金条流水"], report); err != nil {
 			return err
 		}
-		if err := s.mergeTravelRows(ctx, tx, book.Sheets["玩家进出城记录"], sourceSessions, false, report); err != nil {
+		if err := s.mergeTravelRows(ctx, tx, book.Sheets["已取消进出城记录"], sourceSessions, true, report); err != nil {
 			return err
 		}
-		if err := s.mergeTravelRows(ctx, tx, book.Sheets["已取消进出城记录"], sourceSessions, true, report); err != nil {
+		if err := s.mergeTravelRows(ctx, tx, book.Sheets["玩家进出城记录"], sourceSessions, false, report); err != nil {
 			return err
 		}
 		if err := s.mergeExtensionSheet(ctx, tx, book.Sheets["时长增加记录"], report); err != nil {
@@ -102,6 +108,11 @@ func (s *Store) MergeWorkbook(ctx context.Context, path string) (*MergeReport, e
 		}
 		if sheet, ok := book.Sheets["出城记录"]; ok {
 			if err := s.mergeOutOfCityRecords(ctx, tx, sheet, report); err != nil {
+				return err
+			}
+		}
+		if sheet := book.Sheets["公司成员登记"]; sheet != nil {
+			if err := s.mergeCompanyMembers(ctx, tx, sheet, report); err != nil {
 				return err
 			}
 		}
@@ -131,26 +142,19 @@ func validateMergeWorkbook(book *XLSXWorkbook) error {
 	if err := requireSheets(book, mergeLegacySheets); err != nil {
 		return err
 	}
-	if len(book.Sheets) != len(mergeLegacySheets) && len(book.Sheets) != len(mergeRequiredSheets) {
-		allowed := map[string]bool{}
-		for _, sheet := range mergeRequiredSheets {
-			allowed[sheet] = true
-		}
-		var extras []string
-		for sheet := range book.Sheets {
-			if !allowed[sheet] {
-				extras = append(extras, sheet)
-			}
-		}
-		if len(extras) > 0 {
-			return fmt.Errorf("unsupported workbook format: unexpected sheet(s): %s", strings.Join(extras, ", "))
-		}
-		return fmt.Errorf("unsupported workbook format: expected %d or %d sheet(s), got %d", len(mergeLegacySheets), len(mergeRequiredSheets), len(book.Sheets))
+	var expected []string
+	switch len(book.Sheets) {
+	case len(mergeLegacySheets):
+		expected = mergeLegacySheets
+	case len(mergeEightSheets):
+		expected = mergeEightSheets
+	case len(mergeRequiredSheets):
+		expected = mergeRequiredSheets
+	default:
+		return fmt.Errorf("unsupported workbook format: expected 7, 8 or 10 sheets, got %d", len(book.Sheets))
 	}
-	if len(book.Sheets) == len(mergeRequiredSheets) {
-		if err := requireSheets(book, mergeRequiredSheets); err != nil {
-			return err
-		}
+	if err := requireSheets(book, expected); err != nil {
+		return err
 	}
 	requiredHeaders := map[string][]string{
 		"数据库":      {"姓名", "编号", "金条余额", "常驻居民/城邦居民", "当前身份", "历史身份记录", "备注"},
@@ -163,6 +167,10 @@ func validateMergeWorkbook(book *XLSXWorkbook) error {
 	}
 	if _, ok := book.Sheets["出城记录"]; ok {
 		requiredHeaders["出城记录"] = []string{"开城时间", "进城时间", "姓名", "编号", "出城时间", "回城时间", "出城操作员", "回城操作员"}
+	}
+	if book.Sheets["公司配置"] != nil {
+		requiredHeaders["公司配置"] = companyColumns
+		requiredHeaders["公司成员登记"] = companyMemberColumns
 	}
 	for sheet, headers := range requiredHeaders {
 		if err := requireHeaders(book.Sheets[sheet], headers); err != nil {
@@ -304,6 +312,18 @@ func (s *Store) mergeIdentityHistory(ctx context.Context, tx *sql.Tx, sheet *XLS
 }
 
 func (s *Store) mergeGoldRecords(ctx context.Context, tx *sql.Tx, sheet *XLSXSheet, report *MergeReport) error {
+	type transferLeg struct {
+		code, typ, occurredAt, remark, operator string
+		amount                                  int64
+		voided                                  bool
+	}
+	type matchKey struct {
+		code, time, typ string
+		amount          int64
+	}
+	occurrences := map[matchKey]int{}
+	firstLeg := make(map[string]transferLeg)
+	paired := make(map[string]bool)
 	for _, row := range sheet.Rows {
 		code, err := requireTextCodeCell(sheet.Name, row, "编号")
 		if err != nil {
@@ -339,15 +359,47 @@ func (s *Store) mergeGoldRecords(ctx context.Context, tx *sql.Tx, sheet *XLSXShe
 		affectBalance := recordType != GoldAllocate
 		balanceReverted := voided && affectBalance
 		var id int64
-		err = tx.QueryRowContext(ctx, `SELECT id FROM gold_records
-			WHERE resident_code = ? AND occurred_at = ? AND record_type = ? AND amount = ?
-			ORDER BY id LIMIT 1`, code, occurredAt, recordType, amount).Scan(&id)
+		transferID := textCell(row, "转账编号")
+		if transferID == "" {
+			key := matchKey{code, occurredAt, recordType, amount}
+			offset := occurrences[key]
+			occurrences[key]++
+			if operatingGold(recordType) {
+				var found bool
+				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM companies WHERE account_code=?)", code).Scan(&found); err != nil {
+					return err
+				}
+				if !found || amount == 0 || (recordType == GoldOperatingIncome) != (amount > 0) {
+					return mergeCellError(sheet.Name, row.Index, "类型", "运营流水的账户或金额方向无效")
+				}
+			}
+			err = tx.QueryRowContext(ctx, `SELECT id FROM gold_records
+				WHERE transfer_id = '' AND resident_code = ? AND occurred_at = ? AND record_type = ? AND operating=? AND amount = ?
+				ORDER BY id LIMIT 1 OFFSET ?`, code, occurredAt, goldDirection(recordType), operatingGold(recordType), amount, offset).Scan(&id)
+		} else {
+			if _, err := requireTextCodeCell(sheet.Name, row, "转账编号"); err != nil {
+				return err
+			}
+			if (recordType != GoldIn || amount <= 0) && (recordType != GoldOut || amount >= 0) {
+				return mergeCellError(sheet.Name, row.Index, "数量", "转账必须为正数存入或负数取出")
+			}
+			if prev, found := firstLeg[transferID]; found {
+				if paired[transferID] || prev.code == code || prev.typ == recordType || prev.amount != -amount ||
+					prev.voided != voided || prev.occurredAt != occurredAt || prev.remark != remark || prev.operator != operator {
+					return mergeCellError(sheet.Name, row.Index, "转账编号", "同一转账的两笔流水不匹配")
+				}
+				paired[transferID] = true
+			} else {
+				firstLeg[transferID] = transferLeg{code, recordType, occurredAt, remark, operator, amount, voided}
+			}
+			err = tx.QueryRowContext(ctx, `SELECT id FROM gold_records WHERE transfer_id = ? AND record_type = ?`, transferID, recordType).Scan(&id)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO gold_records(
 				resident_code, resident_name_snapshot, identity_snapshot, record_type, amount,
-				balance_after, remark, affect_balance, voided, balance_reverted, operator, occurred_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				code, name, identity, recordType, amount, balance, remark, boolInt(affectBalance), boolInt(voided), boolInt(balanceReverted), operator, occurredAt); err != nil {
+				balance_after, remark, affect_balance, voided, balance_reverted, operator, occurred_at, transfer_id, operating
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				code, name, identity, goldDirection(recordType), amount, balance, remark, boolInt(affectBalance), boolInt(voided), boolInt(balanceReverted), operator, occurredAt, transferID, operatingGold(recordType)); err != nil {
 				return err
 			}
 			report.addInserted(sheet.Name)
@@ -357,13 +409,18 @@ func (s *Store) mergeGoldRecords(ctx context.Context, tx *sql.Tx, sheet *XLSXShe
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE gold_records
-			SET resident_name_snapshot = ?, identity_snapshot = ?, balance_after = ?, remark = ?,
+			SET resident_code = ?, occurred_at = ?, amount = ?, resident_name_snapshot = ?, identity_snapshot = ?, balance_after = ?, remark = ?,
 				affect_balance = ?, voided = ?, balance_reverted = ?, operator = ?
 			WHERE id = ?`,
-			name, identity, balance, remark, boolInt(affectBalance), boolInt(voided), boolInt(balanceReverted), operator, id); err != nil {
+			code, occurredAt, amount, name, identity, balance, remark, boolInt(affectBalance), boolInt(voided), boolInt(balanceReverted), operator, id); err != nil {
 			return err
 		}
 		report.addUpdated(sheet.Name)
+	}
+	for id := range firstLeg {
+		if !paired[id] {
+			return fmt.Errorf("%s：转账 %s 缺少配对流水", sheet.Name, id)
+		}
 	}
 	return nil
 }
@@ -408,8 +465,9 @@ func (s *Store) mergeTravelRows(ctx context.Context, tx *sql.Tx, sheet *XLSXShee
 		}
 		var id int64
 		err = tx.QueryRowContext(ctx, `SELECT id FROM travel_records
-			WHERE session_opened_at = ? AND resident_code = ? AND enter_at = ?
-			ORDER BY id LIMIT 1`, sessionOpenedAt, code, enterAt).Scan(&id)
+			WHERE session_opened_at = ? AND resident_code = ? AND enter_at = ? AND
+			(COALESCE(canceled_at,'')=? OR (?<>'' AND canceled_at IS NULL))
+			ORDER BY (COALESCE(canceled_at,'')=?) DESC,id LIMIT 1`, sessionOpenedAt, code, enterAt, canceledAt, canceledAt, canceledAt).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			res, err := tx.ExecContext(ctx, `INSERT INTO travel_records(
 				session_opened_at, resident_code, resident_name_snapshot, identity_snapshot, enter_at, leave_at,
@@ -493,7 +551,20 @@ func (s *Store) mergeExtensionSheet(ctx context.Context, tx *sql.Tx, sheet *XLSX
 		if minutes == 0 || minutes > int64(math.MaxInt32) || minutes < -int64(math.MaxInt32)-1 {
 			return mergeCellError(sheet.Name, row.Index, "增加分钟", "必须是非零整数")
 		}
-		travelID, err := findTravelForExtension(ctx, tx, s.loc, sessionOpenedAt, code, occurredAt)
+		var travelID int64
+		if textCell(row, "进城时间") == "" {
+			travelID, err = findTravelForExtension(ctx, tx, s.loc, sessionOpenedAt, code, occurredAt)
+		} else {
+			enter, e := parseMergeTime(s, sheet.Name, row, "进城时间", true)
+			if e != nil {
+				return e
+			}
+			canceled, e := parseMergeTime(s, sheet.Name, row, "进城取消时间", false)
+			if e != nil {
+				return e
+			}
+			err = tx.QueryRowContext(ctx, "SELECT id FROM travel_records WHERE session_opened_at=? AND resident_code=? AND enter_at=? AND COALESCE(canceled_at,'')=?", sessionOpenedAt, code, enter, canceled).Scan(&travelID)
+		}
 		if err != nil {
 			return mergeCellError(sheet.Name, row.Index, "开城时间", err.Error())
 		}
@@ -673,10 +744,14 @@ func parseMergeGoldType(sheet string, row XLSXRow) (string, error) {
 		return GoldOut, nil
 	case "罚没":
 		return GoldForfeit, nil
+	case "运营收入":
+		return GoldOperatingIncome, nil
+	case "运营支出":
+		return GoldOperatingExpense, nil
 	case "拨付":
 		return GoldAllocate, nil
 	default:
-		return "", mergeCellError(sheet, row.Index, "类型", "必须是 存入/取出/罚没/拨付")
+		return "", mergeCellError(sheet, row.Index, "类型", "必须是 存入/取出/罚没/拨付/运营收入/运营支出")
 	}
 }
 

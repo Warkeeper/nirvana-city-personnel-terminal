@@ -56,6 +56,8 @@
         /* ===== Header ===== */
         .header {
             display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
             justify-content: space-between;
             align-items: center;
             margin-bottom: 12px;
@@ -63,6 +65,7 @@
 
         .header > div {
             display: flex;
+            flex-wrap: wrap;
             gap: 6px;
             align-items: center;
         }
@@ -1125,6 +1128,11 @@
         .dark .city-resident-stats span {
             border-bottom-color: rgba(215, 230, 255, .35);
         }
+        .company-card { margin-bottom:10px }
+        .company-card-header,.company-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
+        .company-card-header { justify-content:space-between }
+        .company-actions .el-button { margin:0 }
+        .company-account { margin:6px 0; font-size:13px }
     </style>
 </head>
 
@@ -1170,6 +1178,7 @@
                 🛑 闭城
             </el-button>
             <el-button size="small" type="info" icon="el-icon-s-order" @click="openCityLedger">城邦流水查询</el-button>
+            <el-button size="small" type="primary" icon="el-icon-sort" @click="openGoldTransfer">金条转账</el-button>
             <el-button size="small" type="info" @click="openNpcConfig">常驻配置</el-button>
             <el-button size="small" type="info" @click="openResidentMaintenance">居民维护</el-button>
             <el-button size="small" type="primary" @click="exportCurrentData">⬇ 导出当前数据</el-button>
@@ -1367,6 +1376,33 @@
         </span>
     </el-dialog>
 
+    <el-dialog title="金条转账" :visible.sync="transferVisible" width="min(460px, 94%)"
+               :close-on-click-modal="false" :close-on-press-escape="!transferSubmitting" :show-close="!transferSubmitting">
+        <el-form label-position="top" :disabled="transferSubmitting" @submit.native.prevent="submitTransfer">
+            <el-form-item v-for="(party, index) in transferParties" :key="party.label" :label="party.label">
+                <el-select v-model="party.resident" value-key="code" filterable remote clearable
+                           :remote-method="query => searchTransferParty(party, query)" :loading="party.loading"
+                           :placeholder="'搜索' + party.label + '姓名或编号'" style="width:100%">
+                    <el-option v-for="resident in party.options" :key="resident.code" :value="resident"
+                               :label="resident.name + '（' + resident.code + '）'">
+                        {{ resident.name }}（{{ resident.code }}） · 余额 {{ resident.balance }} 根
+                    </el-option>
+                </el-select>
+                <div v-if="party.resident" class="dialog-tip">
+                    当前 {{ party.resident.balance }} 根<span v-if="Number.isSafeInteger(transferAmount) && transferAmount > 0">，转账后 {{ party.resident.balance + (index === 0 ? -transferAmount : transferAmount) }} 根</span>
+                </div>
+            </el-form-item>
+            <el-form-item label="金条数量">
+                <el-input-number v-model="transferAmount"></el-input-number>
+            </el-form-item>
+            <div v-if="transferProblem" class="warning-text" role="alert">{{ transferProblem }}</div>
+        </el-form>
+        <span slot="footer">
+            <el-button :disabled="transferSubmitting" @click="transferVisible=false">取消</el-button>
+            <el-button type="primary" :disabled="!canTransfer" :loading="transferSubmitting" @click="submitTransfer">确认转账</el-button>
+        </span>
+    </el-dialog>
+
     <!-- ===== Gold ledger query ===== -->
     <el-dialog
             :title="ledgerDialogTitle"
@@ -1434,6 +1470,11 @@
             </el-table-column>
             <el-table-column prop="operator" label="操作员" min-width="100" show-overflow-tooltip>
                 <template slot-scope="s">{{ s.row.operator || '-' }}</template>
+            </el-table-column>
+            <el-table-column v-if="!needsImport && ledgerRecords.some(r => r.transferId || r.typeCode==='operating_income' || r.typeCode==='operating_expense')" label="操作" width="80">
+                <template slot-scope="s">
+                    <el-button v-if="(s.row.transferId || s.row.typeCode==='operating_income' || s.row.typeCode==='operating_expense') && !s.row.voided" size="mini" type="danger" @click="voidRecord(s.row)">作废</el-button>
+                </template>
             </el-table-column>
         </el-table>
 
@@ -1578,6 +1619,82 @@
             <el-button @click="residentProfileVisible=false">取 消</el-button>
             <el-button type="primary" @click="submitResidentProfile">保 存</el-button>
         </span>
+    </el-dialog>
+
+    <section class="role-section company-section">
+        <div class="role-section-header">
+            <h3>公司运营</h3>
+            <el-button size="small" icon="el-icon-plus" @click="openCompanyConfig()">配置新公司</el-button>
+        </div>
+        <el-card v-if="!session.companies.length" shadow="never">尚未配置公司</el-card>
+        <el-card v-for="company in session.companies" :key="company.id" shadow="never" class="company-card">
+            <div class="company-card-header">
+                <div>
+                    <strong>{{ company.name }}</strong>
+                    <el-tag v-if="!company.enabled" size="mini" type="info">已停用</el-tag>
+                    <div class="company-account">{{ company.accountName }} #{{ company.accountCode }} · 余额 {{ company.balance }} 根</div>
+                </div>
+                <div class="company-actions">
+                    <el-button size="mini" :disabled="needsImport || !company.enabled" @click="openCompanyMember(company)">登记成员</el-button>
+                    <el-button size="mini" type="success" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_income')">运营收入</el-button>
+                    <el-button size="mini" type="warning" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_expense')">运营支出</el-button>
+                    <el-button size="mini" @click="openCompanyHistory(company)">场次历史</el-button>
+                    <el-button size="mini" @click="openCompanyConfig(company)">配置</el-button>
+                </div>
+            </div>
+            <el-table v-if="company.members.length" :data="company.members" size="small">
+                <el-table-column label="本场成员" min-width="140"><template slot-scope="s">{{ s.row.residentName }} #{{ s.row.residentCode }}</template></el-table-column>
+                <el-table-column label="进城时间" min-width="155"><template slot-scope="s">{{ formatDateTime(s.row.enterAt) }}</template></el-table-column>
+                <el-table-column label="进城时长"><template slot-scope="s">{{ companyHours(s.row.stayMinutes) }}</template></el-table-column>
+                <el-table-column label="工作时长"><template slot-scope="s">{{ companyHours(s.row.workMinutes) }}</template></el-table-column>
+                <el-table-column label="进城状态"><template slot-scope="s">{{ s.row.canceled ? '已取消' : '有效' }}</template></el-table-column>
+                <el-table-column label="操作" width="110" v-if="company.enabled"><template slot-scope="s">
+                    <el-button type="text" @click="openCompanyMember(company,s.row)">修改</el-button>
+                    <el-button type="text" @click="removeCompanyMember(company,s.row)">撤销</el-button>
+                </template></el-table-column>
+            </el-table>
+            <div v-else-if="!needsImport" class="company-account">本场暂无成员</div>
+        </el-card>
+    </section>
+
+    <el-dialog :title="companyForm.id ? '公司配置' : '配置新公司'" :visible.sync="companyConfigVisible" width="min(460px, 94vw)" :close-on-click-modal="false">
+        <el-form label-position="top">
+            <el-form-item label="公司名称"><el-input v-model.trim="companyForm.name" maxlength="255"></el-input></el-form-item>
+            <el-form-item label="公司账户">
+                <span v-if="companyForm.id">{{ companyForm.accountName }} #{{ companyForm.accountCode }}</span>
+                <el-select v-else v-model="companyForm.accountCode" filterable remote :remote-method="searchCompanyAccounts" placeholder="搜索常驻居民姓名或编号" style="width:100%">
+                    <el-option v-for="r in companyAccounts" :key="r.code" :value="r.code" :label="r.name+' #'+r.code" :disabled="session.companies.some(c => c.accountCode===r.code)"></el-option>
+                </el-select>
+            </el-form-item>
+            <el-form-item v-if="companyForm.id" label="运营状态"><el-switch v-model="companyForm.enabled" active-text="启用" inactive-text="停用"></el-switch></el-form-item>
+        </el-form>
+        <span slot="footer"><el-button @click="companyConfigVisible=false">取消</el-button><el-button type="primary" :loading="companySaving" @click="saveCompany">保存</el-button></span>
+    </el-dialog>
+
+    <el-dialog :title="memberForm.companyName+' · 成员登记'" :visible.sync="companyMemberVisible" width="min(490px, 94vw)" :close-on-click-modal="false">
+        <el-form label-position="top">
+            <el-form-item label="本场进城居民">
+                <el-select v-model="memberForm.travelId" filterable :disabled="!!memberForm.id" placeholder="选择居民姓名或编号" style="width:100%">
+                    <el-option v-for="p in companyCandidates" :key="p.travelId" :value="p.travelId" :label="p.name+' #'+p.code+' · '+formatDateTime(p.enterTime)"></el-option>
+                </el-select>
+            </el-form-item>
+            <p v-if="selectedCompanyTraveler">进城时间 {{ formatDateTime(selectedCompanyTraveler.enterTime) }} · 进城时长 {{ companyHours(Math.round(selectedCompanyTraveler.stayHours * 60)) }}</p>
+            <el-form-item label="工作时长（小时，可留空）"><el-input v-model.trim="memberForm.hours" inputmode="decimal" clearable placeholder="例如 1.5"></el-input></el-form-item>
+        </el-form>
+        <span slot="footer"><el-button @click="companyMemberVisible=false">取消</el-button><el-button type="primary" :loading="companySaving" @click="saveCompanyMember">保存</el-button></span>
+    </el-dialog>
+
+    <el-dialog :title="historyCompanyName+' · 场次历史'" :visible.sync="companyHistoryVisible" width="min(800px, 96vw)">
+        <el-select v-model="companyHistorySession" placeholder="选择开城场次" style="width:100%">
+            <el-option v-for="date in companyHistorySessions" :key="date" :value="date" :label="formatDateTime(date)"></el-option>
+        </el-select>
+        <el-table :data="companyHistoryRows.filter(m => m.sessionOpenedAt===companyHistorySession)" size="small" empty-text="暂无登记记录">
+            <el-table-column label="成员" min-width="120"><template slot-scope="s">{{ s.row.residentName }} #{{ s.row.residentCode }}</template></el-table-column>
+            <el-table-column label="进城时间" min-width="150"><template slot-scope="s">{{ formatDateTime(s.row.enterAt) }}</template></el-table-column>
+            <el-table-column label="进城时长"><template slot-scope="s">{{ companyHours(s.row.stayMinutes) }}</template></el-table-column>
+            <el-table-column label="工作时长"><template slot-scope="s">{{ companyHours(s.row.workMinutes) }}</template></el-table-column>
+            <el-table-column label="状态"><template slot-scope="s">{{ s.row.removed ? '登记已撤销' : '已登记' }}{{ s.row.canceled ? ' · 进城已取消' : '' }}</template></el-table-column>
+        </el-table>
     </el-dialog>
 
     <!-- ===== NPC ===== -->
@@ -1880,7 +1997,7 @@
     </el-dialog>
     <!-- ===== 操作弹窗 ===== -->
     <el-dialog
-            title="金条业务办理"
+            :title="goldCompanyName ? goldCompanyName+' · '+(operateType==='operating_income'?'运营收入':'运营支出') : '金条业务办理'"
             :visible.sync="operateVisible"
             width="460px"
             custom-class="gold-operate-dialog"
@@ -1894,14 +2011,14 @@
                 <span class="label">当前余额</span>
                 <span class="value"><i class="el-icon-coin"></i> {{ currentRole?.balance }}</span>
             </div>
-            <div class="balance-display identity-display">
+            <div v-if="!goldCompanyName" class="balance-display identity-display">
                 <span class="label">当前身份：</span>
                 <span class="value">{{ currentRole?.identityCurrent || '未设置' }}</span>
             </div>
         </div>
 
         <el-form class="operate-form-compact" label-position="left" label-width="72px">
-            <el-form-item label="交易类型">
+            <el-form-item v-if="!goldCompanyName" label="交易类型">
                 <el-radio-group v-model="operateType" size="small">
                     <el-radio-button label="allocate">🧾 拨付</el-radio-button>
                     <el-radio-button label="in">📥 存入</el-radio-button>
@@ -1924,7 +2041,7 @@
                     </div>
                 </div>
                 <transition name="el-zoom-in-top">
-                    <div v-if="(operateType==='out' || operateType==='forfeit') && (currentRole.balance - operateAmount < 0)" class="warning-text">
+                    <div v-if="(operateType==='out' || operateType==='forfeit' || operateType==='operating_expense') && (currentRole.balance - operateAmount < 0)" class="warning-text">
                         <i class="el-icon-warning-outline"></i> 操作后余额将为负数
                         ({{ currentRole.balance - operateAmount }})
                     </div>
@@ -1964,7 +2081,7 @@
 
         <span slot="footer" class="dialog-footer">
     <el-button @click="operateVisible = false">取 消</el-button>
-    <el-button type="primary" @click="submitOperate">立即确认</el-button>
+    <el-button type="primary" :loading="goldSubmitting" @click="submitOperate">立即确认</el-button>
     </span>
     </el-dialog>
 
@@ -2055,6 +2172,8 @@
         <div class="summary-row"><strong>当前余额：</strong>{{ summary.balance }}</div>
         <div class="summary-row"><strong>存入：</strong>{{ summary.in }}</div>
         <div class="summary-row"><strong>取出：</strong>{{ summary.out }}</div>
+        <div class="summary-row"><strong>运营收入：</strong>{{ summary.operating_income }}</div>
+        <div class="summary-row"><strong>运营支出：</strong>{{ summary.operating_expense }}</div>
         <div class="summary-row"><strong>罚没：</strong>{{ summary.forfeit }}</div>
         <div class="summary-row"><strong>拨付：</strong>{{ summary.allocate }}</div>
         <div class="summary-row"><strong>净变化：</strong>{{ summary.net }}</div>

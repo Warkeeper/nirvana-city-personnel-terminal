@@ -34,7 +34,7 @@ func run() error {
 	defaultDataDir := filepath.Join(filepath.Dir(exe), "data")
 	dataDir := flag.String("data-dir", defaultDataDir, "SQLite data directory")
 	noBrowser := flag.Bool("no-browser", false, "do not open the browser automatically")
-	mergePath := flag.String("merge", "", "merge an 8-sheet or legacy 7-sheet ncpt xlsx export into the SQLite database and exit")
+	mergePath := flag.String("merge", "", "merge a 10-sheet or legacy 7/8-sheet ncpt xlsx export into the SQLite database and exit")
 	flag.Parse()
 
 	if *mergePath != "" {

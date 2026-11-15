@@ -60,6 +60,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/identity/history/", s.writeHandler(s.handleIdentityHistoryPath))
 	mux.HandleFunc("/api/v1/gold/records/query", s.handleQueryGoldRecords)
 	mux.HandleFunc("/api/v1/gold/records", s.writeHandler(s.handleCreateGoldRecord))
+	mux.HandleFunc("/api/v1/companies", s.writeHandler(s.handleCompany))
+	mux.HandleFunc("/api/v1/companies/members", s.writeHandler(s.handleCompanyMember))
+	mux.HandleFunc("/api/v1/companies/candidates", s.handleCompanyCandidates)
+	mux.HandleFunc("/api/v1/companies/history", s.handleCompanyHistory)
+	mux.HandleFunc("/api/v1/gold/transfers", s.guardWrite(s.handleCreateGoldTransfer))
 	mux.HandleFunc("/api/v1/gold/records/", s.writeHandler(s.handleGoldRecordPath))
 	mux.HandleFunc("/api/v1/travel/extensions", s.writeHandler(s.handleExtendTravel))
 	mux.HandleFunc("/api/v1/travel/hide", s.writeHandler(s.handleHideTravel))
@@ -221,6 +226,19 @@ func (s *Server) handleCreateGoldRecord(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	state, err := s.store.CreateGoldRecord(r.Context(), in)
+	respond(w, state, err)
+}
+
+func (s *Server) handleCreateGoldTransfer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var in GoldTransferInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	state, err := s.store.CreateGoldTransfer(r.Context(), in, strings.TrimSpace(r.Header.Get("Idempotency-Key")))
 	respond(w, state, err)
 }
 
@@ -485,7 +503,7 @@ func (s *Server) handleFrontend(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, info.Name(), info.ModTime(), bytes.NewReader(data))
 }
 
-func (s *Server) writeHandler(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) guardWrite(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 			next(w, r)
@@ -504,6 +522,20 @@ func (s *Server) writeHandler(next http.HandlerFunc) http.HandlerFunc {
 			respondStatus(w, http.StatusBadRequest, "Idempotency-Key is required")
 			return
 		}
+		next(w, r)
+	}
+}
+
+type writeReceiptContextKey struct{}
+type writeReceipt struct{ key, method, path, hash string }
+
+func (s *Server) writeHandler(next http.HandlerFunc) http.HandlerFunc {
+	return s.guardWrite(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+			next(w, r)
+			return
+		}
+		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			respond(w, nil, err)
@@ -516,7 +548,7 @@ func (s *Server) writeHandler(next http.HandlerFunc) http.HandlerFunc {
 			respond(w, nil, err)
 			return
 		}
-		if found {
+		if found && status != 0 {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(stored))
@@ -524,11 +556,12 @@ func (s *Server) writeHandler(next http.HandlerFunc) http.HandlerFunc {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		rec := &responseCapture{ResponseWriter: w, status: http.StatusOK}
-		next(rec, r)
-		if rec.status >= 200 && rec.status < 300 {
+		receipt := writeReceipt{key: key, method: r.Method, path: r.URL.Path, hash: hash}
+		next(rec, r.WithContext(context.WithValue(r.Context(), writeReceiptContextKey{}, receipt)))
+		if !found && rec.status >= 200 && rec.status < 300 {
 			_ = s.storeIdempotency(r.Context(), key, r.Method, r.URL.Path, hash, rec.status, rec.buf.String())
 		}
-	}
+	})
 }
 
 func (s *Server) checkSameOrigin(r *http.Request) error {
@@ -567,7 +600,7 @@ func (s *Server) lookupIdempotency(ctx context.Context, key, hash string) (int, 
 
 func (s *Server) storeIdempotency(ctx context.Context, key, method, path, hash string, status int, body string) error {
 	_, err := s.store.db.ExecContext(ctx, `INSERT INTO idempotency_requests(key, method, path, payload_hash, response_status, response_body, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?)`, key, method, path, hash, status, body, s.store.nowString())
+		VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING`, key, method, path, hash, status, body, s.store.nowString())
 	return err
 }
 

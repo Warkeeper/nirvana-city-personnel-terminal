@@ -82,6 +82,7 @@ type IdentityDTO struct {
 }
 
 type GoldRecordDTO struct {
+	TransferID    string `json:"transferId,omitempty"`
 	ID            int64  `json:"id"`
 	RoleID        string `json:"roleId"`
 	Time          string `json:"time"`
@@ -106,6 +107,7 @@ type GoldRecordPage struct {
 }
 
 type SessionDTO struct {
+	Companies                     []CompanyCard    `json:"companies"`
 	Roles                         []RoleDTO        `json:"roles"`
 	Records                       []GoldRecordDTO  `json:"records"`
 	LatestOperation               *LatestOperation `json:"latestOperation,omitempty"`

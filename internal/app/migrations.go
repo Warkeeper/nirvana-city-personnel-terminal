@@ -85,6 +85,21 @@ func (s *Store) migrate(ctx context.Context) error {
 				out_operator TEXT NOT NULL DEFAULT '',
 				return_operator TEXT
 			)`,
+			`CREATE TABLE IF NOT EXISTS companies (
+				id TEXT PRIMARY KEY,
+				account_code TEXT NOT NULL UNIQUE REFERENCES residents(code),
+				name TEXT NOT NULL,
+				enabled INTEGER NOT NULL CHECK (enabled IN (0,1))
+			)`,
+			`CREATE TABLE IF NOT EXISTS company_members (
+				id TEXT PRIMARY KEY,
+				company_id TEXT NOT NULL REFERENCES companies(id),
+				travel_id INTEGER NOT NULL REFERENCES travel_records(id),
+				work_minutes INTEGER CHECK(work_minutes >= 0),
+				removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+				UNIQUE(company_id, travel_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_company_members_travel ON company_members(travel_id)`,
 			`CREATE TABLE IF NOT EXISTS npc_panel_state (
 				resident_code TEXT PRIMARY KEY REFERENCES residents(code) ON UPDATE RESTRICT ON DELETE RESTRICT,
 				visible INTEGER NOT NULL,
@@ -98,6 +113,12 @@ func (s *Store) migrate(ctx context.Context) error {
 				response_status INTEGER NOT NULL,
 				response_body TEXT NOT NULL,
 				created_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS gold_transfer_requests (
+				request_key TEXT PRIMARY KEY,
+				from_code TEXT NOT NULL,
+				to_code TEXT NOT NULL,
+				amount INTEGER NOT NULL
 			)`,
 			`CREATE TABLE IF NOT EXISTS audit_events (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -142,6 +163,24 @@ func (s *Store) migrate(ctx context.Context) error {
 		if current > schemaVersion {
 			return fmt.Errorf("database schema version %d is newer than app schema %d", current, schemaVersion)
 		}
+		if current < 6 {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('gold_records') WHERE name = 'transfer_id')`).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				if _, err := tx.ExecContext(ctx, `ALTER TABLE gold_records ADD COLUMN transfer_id TEXT NOT NULL DEFAULT ''
+					CHECK (transfer_id = '' OR record_type IN ('in', 'out'))`); err != nil {
+					return err
+				}
+			}
+		}
+		if current < 7 {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE gold_records ADD COLUMN operating INTEGER NOT NULL DEFAULT 0
+				CHECK (operating = 0 OR (operating = 1 AND record_type IN ('in','out') AND transfer_id = ''))`); err != nil {
+				return err
+			}
+		}
 		if err := s.cleanupDuplicateActiveTravelRecordsTx(ctx, tx); err != nil {
 			return err
 		}
@@ -150,6 +189,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			`CREATE INDEX IF NOT EXISTS idx_identity_history_code ON identity_history(resident_code, occurred_at)`,
 			`CREATE INDEX IF NOT EXISTS idx_gold_records_code_time ON gold_records(resident_code, occurred_at)`,
 			`CREATE INDEX IF NOT EXISTS idx_gold_records_time ON gold_records(occurred_at)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_gold_transfer_direction ON gold_records(transfer_id, record_type) WHERE transfer_id <> ''`,
 			`CREATE INDEX IF NOT EXISTS idx_travel_records_session ON travel_records(session_opened_at, resident_code)`,
 			`CREATE INDEX IF NOT EXISTS idx_travel_records_enter ON travel_records(enter_at)`,
 			`CREATE INDEX IF NOT EXISTS idx_travel_records_leave_visible ON travel_records(leave_at, canceled_at, hidden_at)`,
@@ -173,6 +213,10 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		triggerStmts := []string{
+			outboxTriggerSQL("trg_ncpt_sync_company_insert", "AFTER INSERT", "companies", "company", "NEW.id"),
+			outboxTriggerSQL("trg_ncpt_sync_company_update", "AFTER UPDATE", "companies", "company", "NEW.id"),
+			outboxTriggerSQL("trg_ncpt_sync_company_member_insert", "AFTER INSERT", "company_members", "company_member", "NEW.id"),
+			outboxTriggerSQL("trg_ncpt_sync_company_member_update", "AFTER UPDATE", "company_members", "company_member", "NEW.id"),
 			outboxTriggerSQL("trg_ncpt_sync_resident_insert", "AFTER INSERT", "residents", "resident", "NEW.code"),
 			outboxTriggerSQL("trg_ncpt_sync_resident_update", "AFTER UPDATE", "residents", "resident", "NEW.code"),
 			outboxTriggerSQL("trg_ncpt_sync_gold_insert", "AFTER INSERT", "gold_records", "gold", "CAST(NEW.id AS TEXT)"),

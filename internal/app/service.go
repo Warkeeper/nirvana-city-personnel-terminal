@@ -88,7 +88,7 @@ func (s *Store) CloseCity(ctx context.Context) (*AppState, error) {
 		if err := s.insertAudit(ctx, tx, "city.close", "闭城："+session.Operator, session.Operator, now); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "DELETE FROM idempotency_requests")
+		_, err = tx.ExecContext(ctx, "DELETE FROM idempotency_requests WHERE response_status <> 0")
 		return err
 	})
 	if err != nil {
@@ -309,6 +309,7 @@ func (s *Store) UpdateResident(ctx context.Context, oldCode, newCode, name, rema
 			"UPDATE identity_history SET resident_code = ? WHERE resident_code = ?",
 			"UPDATE gold_records SET resident_code = ? WHERE resident_code = ?",
 			"UPDATE travel_records SET resident_code = ? WHERE resident_code = ?",
+			"UPDATE companies SET account_code = ? WHERE account_code = ?",
 			"UPDATE npc_panel_state SET resident_code = ? WHERE resident_code = ?",
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, newCode, oldCode); err != nil {
@@ -397,20 +398,22 @@ func (s *Store) CreateGoldRecord(ctx context.Context, in GoldInput) (*AppState, 
 	}
 	now := s.nowString()
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		operator := ""
-		if session, _ := s.currentSessionTx(ctx, tx); session != nil {
-			operator = session.Operator
+		operator, err := s.goldOperatorTx(ctx, tx)
+		if err != nil {
+			return err
 		}
 		resident, err := s.residentTx(ctx, tx, in.Code)
 		if err != nil {
 			return err
 		}
-		amount := signedGoldAmount(in.Type, in.Amount)
-		affectBalance := in.Type != GoldAllocate
-		nextBalance := resident.Balance
-		if affectBalance {
-			nextBalance += amount
-			if _, err := tx.ExecContext(ctx, "UPDATE residents SET balance = ?, updated_at = ? WHERE code = ?", nextBalance, now, in.Code); err != nil {
+		if operatingGold(in.Type) {
+			if receipt, ok := ctx.Value(writeReceiptContextKey{}).(writeReceipt); ok {
+				replayed, err := reserveOperatingReceipt(ctx, tx, receipt, now)
+				if err != nil || replayed {
+					return err
+				}
+			}
+			if err := requireOperatingAccount(ctx, tx, in.Code); err != nil {
 				return err
 			}
 		}
@@ -429,56 +432,10 @@ func (s *Store) CreateGoldRecord(ctx context.Context, in GoldInput) (*AppState, 
 				remark = "拨付原因：" + reason
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO gold_records(
-			resident_code, resident_name_snapshot, identity_snapshot, record_type, amount,
-			balance_after, remark, affect_balance, voided, balance_reverted, operator, occurred_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
-			in.Code, resident.Name, resident.Identity, in.Type, amount, nextBalance, remark, boolInt(affectBalance), operator, now); err != nil {
+		if err := postGoldTx(ctx, tx, resident, in.Type, in.Amount, remark, "", operator, now); err != nil {
 			return err
 		}
-		return s.insertAudit(ctx, tx, "gold.create", fmt.Sprintf("%s：%s %d", goldTypeLabel(in.Type), resident.Name, amount), operator, now)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return s.State(ctx, "")
-}
-
-func (s *Store) VoidGoldRecord(ctx context.Context, id int64) (*AppState, error) {
-	if id <= 0 {
-		return nil, fmt.Errorf("%w: record id is required", ErrBadRequest)
-	}
-	now := s.nowString()
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		session, err := s.currentSessionTx(ctx, tx)
-		if err != nil {
-			return err
-		}
-		var code, name, recordType string
-		var amount int64
-		var affectBalance, voided, balanceReverted int
-		err = tx.QueryRowContext(ctx, `SELECT resident_code, resident_name_snapshot, record_type, amount, affect_balance, voided, balance_reverted
-			FROM gold_records WHERE id = ?`, id).Scan(&code, &name, &recordType, &amount, &affectBalance, &voided, &balanceReverted)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
-		if voided == 0 {
-			if _, err := tx.ExecContext(ctx, "UPDATE gold_records SET voided = 1 WHERE id = ?", id); err != nil {
-				return err
-			}
-		}
-		if affectBalance != 0 && balanceReverted == 0 {
-			if _, err := tx.ExecContext(ctx, "UPDATE residents SET balance = balance - ?, updated_at = ? WHERE code = ?", amount, now, code); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE gold_records SET balance_reverted = 1 WHERE id = ?", id); err != nil {
-				return err
-			}
-		}
-		return s.insertAudit(ctx, tx, "gold.void", fmt.Sprintf("作废流水：%s %s %d", name, goldTypeLabel(recordType), amount), session.Operator, now)
+		return s.insertAudit(ctx, tx, "gold.create", fmt.Sprintf("%s：%s %d", goldTypeLabel(in.Type), resident.Name, signedGoldAmount(in.Type, in.Amount)), operator, now)
 	})
 	if err != nil {
 		return nil, err
@@ -740,6 +697,10 @@ func (s *Store) State(ctx context.Context, csrfToken string) (*AppState, error) 
 		return nil, err
 	}
 	dto.LatestOperation = latest
+	dto.Companies, err = s.companyPanel(ctx, currentSession)
+	if err != nil {
+		return nil, err
+	}
 	state.Session = dto
 	return state, nil
 }
@@ -792,8 +753,8 @@ func (s *Store) QueryGoldRecords(ctx context.Context, in GoldRecordQueryInput) (
 		return nil, err
 	}
 	queryArgs := append(append([]any{}, args...), in.PageSize, (in.Page-1)*in.PageSize)
-	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot, record_type, amount,
-		balance_after, remark, affect_balance, voided, operator, occurred_at
+	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot, `+goldTypeSQL+`, amount,
+		balance_after, remark, affect_balance, voided, operator, occurred_at, transfer_id
 		FROM gold_records`+where+`
 		ORDER BY occurred_at DESC, id DESC
 		LIMIT ? OFFSET ?`, queryArgs...)
@@ -860,20 +821,22 @@ func (s *Store) Summary(ctx context.Context, code string) (map[string]any, error
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT record_type, amount, voided, affect_balance FROM gold_records WHERE resident_code = ?", code)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+goldTypeSQL+", amount, voided, affect_balance FROM gold_records WHERE resident_code = ?", code)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	result := map[string]any{
-		"balance":  balance,
-		"in":       int64(0),
-		"out":      int64(0),
-		"forfeit":  int64(0),
-		"allocate": int64(0),
-		"net":      int64(0),
-		"count":    0,
-		"voided":   0,
+		"balance":            balance,
+		"in":                 int64(0),
+		"out":                int64(0),
+		"forfeit":            int64(0),
+		"allocate":           int64(0),
+		GoldOperatingIncome:  int64(0),
+		GoldOperatingExpense: int64(0),
+		"net":                int64(0),
+		"count":              0,
+		"voided":             0,
 	}
 	for rows.Next() {
 		var typ string
@@ -888,6 +851,8 @@ func (s *Store) Summary(ctx context.Context, code string) (map[string]any, error
 			continue
 		}
 		switch typ {
+		case GoldOperatingIncome, GoldOperatingExpense:
+			result[typ] = result[typ].(int64) + abs64(amount)
 		case GoldIn:
 			result["in"] = result["in"].(int64) + abs64(amount)
 		case GoldOut:
@@ -1036,8 +1001,8 @@ func (s *Store) insertAudit(ctx context.Context, tx *sql.Tx, kind, message, oper
 	return err
 }
 
-func (s *Store) loadResidents(ctx context.Context) ([]residentRow, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT code, name, kind, balance, identity_current, remark FROM residents ORDER BY kind, code")
+func (s *Store) loadResidents(ctx context.Context, tx *sql.Tx) ([]residentRow, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT code, name, kind, balance, identity_current, remark FROM residents ORDER BY kind, code")
 	if err != nil {
 		return nil, err
 	}
@@ -1053,8 +1018,8 @@ func (s *Store) loadResidents(ctx context.Context) ([]residentRow, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) loadIdentityHistory(ctx context.Context) (map[string][]IdentityDTO, map[string][]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity, occurred_at, deleted_at
+func (s *Store) loadIdentityHistory(ctx context.Context, tx *sql.Tx) (map[string][]IdentityDTO, map[string][]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity, occurred_at, deleted_at
 		FROM identity_history WHERE deleted_at IS NULL ORDER BY occurred_at DESC, id DESC`)
 	if err != nil {
 		return nil, nil, err
@@ -1243,8 +1208,8 @@ func (s *Store) loadVisibleNPCRoles(ctx context.Context) ([]RoleDTO, []string, [
 }
 
 func (s *Store) loadGoldRecords(ctx context.Context) ([]GoldRecordDTO, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot, record_type, amount,
-		balance_after, remark, affect_balance, voided, operator, occurred_at
+	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot, `+goldTypeSQL+`, amount,
+		balance_after, remark, affect_balance, voided, operator, occurred_at, transfer_id
 		FROM gold_records ORDER BY occurred_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
@@ -1257,8 +1222,8 @@ func (s *Store) loadCurrentSessionGoldRecords(ctx context.Context, session *City
 	if session == nil {
 		return []GoldRecordDTO{}, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot, record_type, amount,
-		balance_after, remark, affect_balance, voided, operator, occurred_at
+	rows, err := s.db.QueryContext(ctx, `SELECT id, resident_code, resident_name_snapshot, identity_snapshot, `+goldTypeSQL+`, amount,
+		balance_after, remark, affect_balance, voided, operator, occurred_at, transfer_id
 		FROM gold_records
 		WHERE occurred_at >= ?
 		ORDER BY occurred_at DESC, id DESC`, session.OpenedAt)
@@ -1276,7 +1241,7 @@ func (s *Store) scanGoldRecords(rows *sql.Rows) ([]GoldRecordDTO, error) {
 		var typ string
 		var affect, voided int
 		var occurred string
-		if err := rows.Scan(&rec.ID, &rec.Code, &rec.Name, &rec.Identity, &typ, &rec.Amount, &rec.Balance, &rec.Remark, &affect, &voided, &rec.Operator, &occurred); err != nil {
+		if err := rows.Scan(&rec.ID, &rec.Code, &rec.Name, &rec.Identity, &typ, &rec.Amount, &rec.Balance, &rec.Remark, &affect, &voided, &rec.Operator, &occurred, &rec.TransferID); err != nil {
 			return nil, err
 		}
 		rec.RoleID = rec.Code
@@ -1297,7 +1262,7 @@ func (s *Store) loadNPCPanel(ctx context.Context, residents []residentRow) ([]st
 		if resident.Kind != KindNPC {
 			continue
 		}
-		if s.isNPCVisible(ctx, resident.Code) {
+		if isNPCVisible(ctx, s.db, resident.Code) {
 			visible = append(visible, resident.Code)
 		} else {
 			hiddenKeys = append(hiddenKeys, resident.Code+"\x00"+resident.Name)
@@ -1306,9 +1271,9 @@ func (s *Store) loadNPCPanel(ctx context.Context, residents []residentRow) ([]st
 	return visible, hiddenKeys, nil
 }
 
-func (s *Store) isNPCVisible(ctx context.Context, code string) bool {
+func isNPCVisible(ctx context.Context, db rowQuerier, code string) bool {
 	var visible int
-	err := s.db.QueryRowContext(ctx, "SELECT visible FROM npc_panel_state WHERE resident_code = ?", code).Scan(&visible)
+	err := db.QueryRowContext(ctx, "SELECT visible FROM npc_panel_state WHERE resident_code = ?", code).Scan(&visible)
 	if err == nil {
 		return visible != 0
 	}
@@ -1438,7 +1403,7 @@ func (s *Store) todayStats(ctx context.Context) (TodayStats, error) {
 			ELSE 0
 		END)
 		FROM gold_records
-		WHERE voided = 0 AND occurred_at >= ?`, GoldIn, GoldOut, GoldAllocate, session.OpenedAt).Scan(&dailyExpense)
+		WHERE voided = 0 AND transfer_id = '' AND occurred_at >= ?`, GoldIn, GoldOut, GoldAllocate, session.OpenedAt).Scan(&dailyExpense)
 	if err != nil {
 		return stats, err
 	}
@@ -1504,7 +1469,7 @@ func normalizeIdentity(identity string) string {
 
 func validGoldType(typ string) bool {
 	switch typ {
-	case GoldIn, GoldOut, GoldForfeit, GoldAllocate:
+	case GoldIn, GoldOut, GoldForfeit, GoldAllocate, GoldOperatingIncome, GoldOperatingExpense:
 		return true
 	default:
 		return false
@@ -1513,7 +1478,7 @@ func validGoldType(typ string) bool {
 
 func signedGoldAmount(typ string, amount int64) int64 {
 	switch typ {
-	case GoldOut, GoldForfeit:
+	case GoldOut, GoldForfeit, GoldOperatingExpense:
 		return -abs64(amount)
 	default:
 		return abs64(amount)
@@ -1528,6 +1493,10 @@ func goldTypeLabel(typ string) string {
 		return "取出"
 	case GoldForfeit:
 		return "罚没"
+	case GoldOperatingIncome:
+		return "运营收入"
+	case GoldOperatingExpense:
+		return "运营支出"
 	case GoldAllocate:
 		return "拨付"
 	default:

@@ -666,6 +666,11 @@ func TestMigrationFromV4AddsOutOfCityStorageAndBackup(t *testing.T) {
 	if _, err := seed.db.Exec("DROP TABLE out_of_city_records"); err != nil {
 		t.Fatal(err)
 	}
+	for _, stmt := range []string{"ALTER TABLE gold_records DROP COLUMN operating", "DROP INDEX idx_gold_transfer_direction", "ALTER TABLE gold_records DROP COLUMN transfer_id", "DROP TABLE gold_transfer_requests"} {
+		if _, err := seed.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := seed.db.Exec("DELETE FROM schema_migrations"); err != nil {
 		t.Fatal(err)
 	}
@@ -681,10 +686,12 @@ func TestMigrationFromV4AddsOutOfCityStorageAndBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer migrated.Close()
-	if got := migrated.SchemaVersion(context.Background()); got != 5 {
-		t.Fatalf("schema version=%d want 5", got)
+	if got := migrated.SchemaVersion(context.Background()); got != schemaVersion {
+		t.Fatalf("schema version=%d want %d", got, schemaVersion)
 	}
 	assertColumnPresence(t, migrated, "out_of_city_records", "travel_id", true)
+	assertColumnPresence(t, migrated, "gold_records", "transfer_id", true)
+	assertColumnPresence(t, migrated, "gold_transfer_requests", "request_key", true)
 	var indexName string
 	if err := migrated.db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_out_of_city_records_open_unique'`).Scan(&indexName); err != nil {
 		t.Fatal(err)
@@ -728,6 +735,7 @@ func TestMigrationDedupesActiveTravelRecordsAndCreatesUniqueIndex(t *testing.T) 
 	secondEnterAt := now.Add(2 * time.Minute).Format(time.RFC3339)
 	leaveAt := now.Add(2 * time.Hour).Format(time.RFC3339)
 	mustExec("DROP INDEX IF EXISTS idx_travel_records_active_unique")
+	mustExec("ALTER TABLE gold_records DROP COLUMN operating")
 	mustExec("DELETE FROM schema_migrations")
 	mustExec("INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)", 2, openedAt)
 	mustExec("INSERT INTO city_sessions(opened_at, operator) VALUES(?, ?)", openedAt, "migration-op")
@@ -1286,7 +1294,7 @@ func TestExportDTOAndXLSXSheets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"数据库", "金条流水", "玩家进出城记录", "身份历史", "时长增加记录", "开城记录", "已取消进出城记录", "出城记录"}
+	want := []string{"数据库", "金条流水", "玩家进出城记录", "身份历史", "时长增加记录", "开城记录", "已取消进出城记录", "出城记录", "公司配置", "公司成员登记"}
 	if len(exported.Sheets) != len(want) {
 		t.Fatalf("sheet count=%d", len(exported.Sheets))
 	}
