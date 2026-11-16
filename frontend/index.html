@@ -103,7 +103,7 @@
             margin: 0;
         }
 
-        .role-title-with-stats {
+        .role-section-title {
             display: inline-flex;
             align-items: center;
             gap: 8px;
@@ -1504,14 +1504,19 @@
     <!-- ===== Players ===== -->
     <div class="role-section">
         <div class="role-section-header">
-            <div class="role-title-with-stats">
+            <div class="role-section-title">
                 <h3>🧑 城邦居民</h3>
+                <el-button size="mini" plain
+                           aria-controls="player-search player-panel-content"
+                           :aria-expanded="playersCollapsed ? 'false' : 'true'"
+                           :aria-label="(playersCollapsed ? '展开' : '收起') + '城邦居民'"
+                           @click="playersCollapsed = !playersCollapsed">{{ playersCollapsed ? '展开' : '收起' }}</el-button>
                 <div class="city-resident-stats">
                     <span>今日进城 {{ cityResidentStats.todayEntered }}</span>
                     <span>当前在城 {{ cityResidentStats.currentInCity }}</span>
                 </div>
             </div>
-            <div class="player-card-search">
+            <div id="player-search" class="player-card-search" v-show="!playersCollapsed">
                 <el-input
                         v-model.trim="playerSearchQuery"
                         class="player-card-search-input"
@@ -1530,42 +1535,44 @@
                 >搜索</el-button>
             </div>
         </div>
-        <div v-if="playerSearchVisible && playerSearchPerformed && playerSearchResults.length" class="npc-search-results player-search-results">
-            <div class="warning-text" style="margin-bottom:6px;color:#606266;">找到以下城邦居民，选择后打开专属框：</div>
-            <el-button
-                    v-for="result in playerSearchResults"
-                    :key="result.id || result.code"
-                    type="text"
-                    class="player-search-result-btn"
-                    @click="selectPlayerSearchResult(result)"
-            >
-                {{ result.code }} - {{ displayResidentName(result.name) }}
-            </el-button>
-        </div>
-        <div v-else-if="playerSearchVisible && playerSearchPerformed" class="warning-text" style="margin:0 0 10px;color:#606266;">
-            未找到匹配的城邦居民。
-        </div>
-        <el-card>
-            <div class="role-buttons">
-                <player-resident-card
-                        v-for="r in sortedPlayers"
-                        :key="r.travelId ? `player-${r.travelId}` : `player-${r.code}`"
-                        :role="r"
-                        :card-style="getResidentCardStyle(r)"
-                        :display-name="displayResidentName(r.name)"
-                        :leave-time-label="getLeaveTimeLabel(r)"
-                        :show-close="true"
-                        :out-of-city-updating="isOutOfCityUpdating(r.travelId)"
-                        @profile="editResidentProfile"
-                        @hide="hideResidentCard"
-                        @gold="openGoldManage"
-                        @identity="openIdentityManage"
-                        @time="openTimeManage"
-                        @summary="openSummary"
-                        @out-of-city-change="setTravelOutOfCity"
-                ></player-resident-card>
+        <div id="player-panel-content" v-show="!playersCollapsed">
+            <div v-if="playerSearchVisible && playerSearchPerformed && playerSearchResults.length" class="npc-search-results player-search-results">
+                <div class="warning-text" style="margin-bottom:6px;color:#606266;">找到以下城邦居民，选择后打开专属框：</div>
+                <el-button
+                        v-for="result in playerSearchResults"
+                        :key="result.id || result.code"
+                        type="text"
+                        class="player-search-result-btn"
+                        @click="selectPlayerSearchResult(result)"
+                >
+                    {{ result.code }} - {{ displayResidentName(result.name) }}
+                </el-button>
             </div>
-        </el-card>
+            <div v-else-if="playerSearchVisible && playerSearchPerformed" class="warning-text" style="margin:0 0 10px;color:#606266;">
+                未找到匹配的城邦居民。
+            </div>
+            <el-card>
+                <div class="role-buttons">
+                    <player-resident-card
+                            v-for="r in sortedPlayers"
+                            :key="r.travelId ? `player-${r.travelId}` : `player-${r.code}`"
+                            :role="r"
+                            :card-style="getResidentCardStyle(r)"
+                            :display-name="displayResidentName(r.name)"
+                            :leave-time-label="getLeaveTimeLabel(r)"
+                            :show-close="true"
+                            :out-of-city-updating="isOutOfCityUpdating(r.travelId)"
+                            @profile="editResidentProfile"
+                            @hide="hideResidentCard"
+                            @gold="openGoldManage"
+                            @identity="openIdentityManage"
+                            @time="openTimeManage"
+                            @summary="openSummary"
+                            @out-of-city-change="setTravelOutOfCity"
+                    ></player-resident-card>
+                </div>
+            </el-card>
+        </div>
     </div>
 
     <el-dialog
@@ -1623,38 +1630,47 @@
 
     <section class="role-section company-section">
         <div class="role-section-header">
-            <h3>公司运营</h3>
-            <el-button size="small" icon="el-icon-plus" @click="openCompanyConfig()">配置新公司</el-button>
-        </div>
-        <el-card v-if="!session.companies.length" shadow="never">尚未配置公司</el-card>
-        <el-card v-for="company in session.companies" :key="company.id" shadow="never" class="company-card">
-            <div class="company-card-header">
-                <div>
-                    <strong>{{ company.name }}</strong>
-                    <el-tag v-if="!company.enabled" size="mini" type="info">已停用</el-tag>
-                    <div class="company-account">{{ company.accountName }} #{{ company.accountCode }} · 余额 {{ company.balance }} 根</div>
-                </div>
-                <div class="company-actions">
-                    <el-button size="mini" :disabled="needsImport || !company.enabled" @click="openCompanyMember(company)">登记成员</el-button>
-                    <el-button size="mini" type="success" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_income')">运营收入</el-button>
-                    <el-button size="mini" type="warning" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_expense')">运营支出</el-button>
-                    <el-button size="mini" @click="openCompanyHistory(company)">场次历史</el-button>
-                    <el-button size="mini" @click="openCompanyConfig(company)">配置</el-button>
-                </div>
+            <div class="role-section-title">
+                <h3>公司运营</h3>
+                <el-button size="mini" plain
+                           aria-controls="company-config-action company-panel-content"
+                           :aria-expanded="companiesCollapsed ? 'false' : 'true'"
+                           :aria-label="(companiesCollapsed ? '展开' : '收起') + '公司运营'"
+                           @click="companiesCollapsed = !companiesCollapsed">{{ companiesCollapsed ? '展开' : '收起' }}</el-button>
             </div>
-            <el-table v-if="company.members.length" :data="company.members" size="small">
-                <el-table-column label="本场成员" min-width="140"><template slot-scope="s">{{ s.row.residentName }} #{{ s.row.residentCode }}</template></el-table-column>
-                <el-table-column label="进城时间" min-width="155"><template slot-scope="s">{{ formatDateTime(s.row.enterAt) }}</template></el-table-column>
-                <el-table-column label="进城时长"><template slot-scope="s">{{ companyHours(s.row.stayMinutes) }}</template></el-table-column>
-                <el-table-column label="工作时长"><template slot-scope="s">{{ companyHours(s.row.workMinutes) }}</template></el-table-column>
-                <el-table-column label="进城状态"><template slot-scope="s">{{ s.row.canceled ? '已取消' : '有效' }}</template></el-table-column>
-                <el-table-column label="操作" width="110" v-if="company.enabled"><template slot-scope="s">
-                    <el-button type="text" @click="openCompanyMember(company,s.row)">修改</el-button>
-                    <el-button type="text" @click="removeCompanyMember(company,s.row)">撤销</el-button>
-                </template></el-table-column>
-            </el-table>
-            <div v-else-if="!needsImport" class="company-account">本场暂无成员</div>
-        </el-card>
+            <el-button id="company-config-action" v-show="!companiesCollapsed" size="small" icon="el-icon-plus" @click="openCompanyConfig()">配置新公司</el-button>
+        </div>
+        <div id="company-panel-content" v-show="!companiesCollapsed">
+            <el-card v-if="!session.companies.length" shadow="never">尚未配置公司</el-card>
+            <el-card v-for="company in session.companies" :key="company.id" shadow="never" class="company-card">
+                <div class="company-card-header">
+                    <div>
+                        <strong>{{ company.name }}</strong>
+                        <el-tag v-if="!company.enabled" size="mini" type="info">已停用</el-tag>
+                        <div class="company-account">{{ company.accountName }} #{{ company.accountCode }} · 余额 {{ company.balance }} 根</div>
+                    </div>
+                    <div class="company-actions">
+                        <el-button size="mini" :disabled="needsImport || !company.enabled" @click="openCompanyMember(company)">登记成员</el-button>
+                        <el-button size="mini" type="success" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_income')">运营收入</el-button>
+                        <el-button size="mini" type="warning" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_expense')">运营支出</el-button>
+                        <el-button size="mini" @click="openCompanyHistory(company)">场次历史</el-button>
+                        <el-button size="mini" @click="openCompanyConfig(company)">配置</el-button>
+                    </div>
+                </div>
+                <el-table v-if="company.members.length" :data="company.members" size="small">
+                    <el-table-column label="本场成员" min-width="140"><template slot-scope="s">{{ s.row.residentName }} #{{ s.row.residentCode }}</template></el-table-column>
+                    <el-table-column label="进城时间" min-width="155"><template slot-scope="s">{{ formatDateTime(s.row.enterAt) }}</template></el-table-column>
+                    <el-table-column label="进城时长"><template slot-scope="s">{{ companyHours(s.row.stayMinutes) }}</template></el-table-column>
+                    <el-table-column label="工作时长"><template slot-scope="s">{{ companyHours(s.row.workMinutes) }}</template></el-table-column>
+                    <el-table-column label="进城状态"><template slot-scope="s">{{ s.row.canceled ? '已取消' : '有效' }}</template></el-table-column>
+                    <el-table-column label="操作" width="110" v-if="company.enabled"><template slot-scope="s">
+                        <el-button type="text" @click="openCompanyMember(company,s.row)">修改</el-button>
+                        <el-button type="text" @click="removeCompanyMember(company,s.row)">撤销</el-button>
+                    </template></el-table-column>
+                </el-table>
+                <div v-else-if="!needsImport" class="company-account">本场暂无成员</div>
+            </el-card>
+        </div>
     </section>
 
     <el-dialog :title="companyForm.id ? '公司配置' : '配置新公司'" :visible.sync="companyConfigVisible" width="min(460px, 94vw)" :close-on-click-modal="false">
@@ -1699,8 +1715,17 @@
 
     <!-- ===== NPC ===== -->
     <div class="role-section">
-        <h3>🛡️ 常驻居民</h3>
-        <el-card>
+        <div class="role-section-header">
+            <div class="role-section-title">
+                <h3>🛡️ 常驻居民</h3>
+                <el-button size="mini" plain
+                           aria-controls="npc-panel-content"
+                           :aria-expanded="npcsCollapsed ? 'false' : 'true'"
+                           :aria-label="(npcsCollapsed ? '展开' : '收起') + '常驻居民'"
+                           @click="npcsCollapsed = !npcsCollapsed">{{ npcsCollapsed ? '展开' : '收起' }}</el-button>
+            </div>
+        </div>
+        <el-card id="npc-panel-content" v-show="!npcsCollapsed">
             <div class="role-buttons npc-role-buttons">
                 <div
                         v-for="group in groupedNpcs"
