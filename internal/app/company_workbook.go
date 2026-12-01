@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strconv"
 )
 
@@ -15,7 +16,7 @@ func (s *Store) companySheets(ctx context.Context, tx *sql.Tx) ([]Sheet, error) 
 	if err != nil {
 		return nil, err
 	}
-	companies := Sheet{Name: "公司配置", Columns: companyColumns}
+	companies := Sheet{Name: "公司配置", Columns: append(slices.Clone(companyColumns), "绑定部门")}
 	members := Sheet{Name: "公司成员登记", Columns: companyMemberColumns}
 	names := map[string]string{}
 	for _, c := range p.Companies {
@@ -24,7 +25,7 @@ func (s *Store) companySheets(ctx context.Context, tx *sql.Tx) ([]Sheet, error) 
 			status = "停用"
 		}
 		names[c.ID] = c.Name
-		companies.Rows = append(companies.Rows, map[string]string{"公司ID": c.ID, "公司名称": c.Name, "账户编号": c.AccountCode, "状态": status})
+		companies.Rows = append(companies.Rows, map[string]string{"公司ID": c.ID, "公司名称": c.Name, "账户编号": c.AccountCode, "状态": status, "绑定部门": c.Department})
 	}
 	for _, m := range p.CompanyMembers {
 		status := "有效"
@@ -58,6 +59,15 @@ func (s *Store) companySheets(ctx context.Context, tx *sql.Tx) ([]Sheet, error) 
 }
 
 func (s *Store) mergeCompanies(ctx context.Context, tx *sql.Tx, sheet *XLSXSheet, report *MergeReport) error {
+	withDepartments := slices.Contains(sheet.Headers, "绑定部门")
+	if withDepartments {
+		// Release bindings in the incoming set so a swap can be restored in either row order.
+		for _, row := range sheet.Rows {
+			if _, err := tx.ExecContext(ctx, "UPDATE companies SET department='' WHERE id=? AND department<>''", textCell(row, "公司ID")); err != nil {
+				return err
+			}
+		}
+	}
 	for _, row := range sheet.Rows {
 		id, err := requireTextCodeCell(sheet.Name, row, "公司ID")
 		if err != nil {
@@ -68,6 +78,10 @@ func (s *Store) mergeCompanies(ctx context.Context, tx *sql.Tx, sheet *XLSXSheet
 			return err
 		}
 		name, status := textCell(row, "公司名称"), textCell(row, "状态")
+		department := textCell(row, "绑定部门")
+		if department != "" && !validDepartment(department) {
+			return mergeCellError(sheet.Name, row.Index, "绑定部门", "未知的对应部门")
+		}
 		if name == "" || (status != "启用" && status != "停用") {
 			return fmt.Errorf("%s row %d: 公司名称或状态无效", sheet.Name, row.Index)
 		}
@@ -75,8 +89,8 @@ func (s *Store) mergeCompanies(ctx context.Context, tx *sql.Tx, sheet *XLSXSheet
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM companies WHERE id=?)", id).Scan(&exists); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `INSERT INTO companies(id,account_code,name,enabled) SELECT ?,code,?,? FROM residents WHERE code=? AND kind='npc'
-   ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled WHERE companies.account_code=excluded.account_code`, id, name, status == "启用", code)
+		res, err := tx.ExecContext(ctx, `INSERT INTO companies(id,account_code,name,enabled,department) SELECT ?,code,?,?,? FROM residents WHERE code=? AND kind='npc'
+   ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,department=CASE WHEN ? THEN excluded.department ELSE companies.department END WHERE companies.account_code=excluded.account_code`, id, name, status == "启用", department, code, withDepartments)
 		if err != nil {
 			return mergeCellError(sheet.Name, row.Index, "账户编号", err.Error())
 		}

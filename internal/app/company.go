@@ -9,12 +9,21 @@ import (
 )
 
 const (
-	GoldOperatingIncome  = "operating_income"
-	GoldOperatingExpense = "operating_expense"
-	goldTypeSQL          = "CASE WHEN operating = 0 THEN record_type WHEN record_type = 'in' THEN 'operating_income' ELSE 'operating_expense' END"
+	GoldOperatingIncome   = "operating_income"
+	GoldOperatingExpense  = "operating_expense"
+	GoldOperatingAllocate = "operating_allocate"
+	goldTypeSQL           = "CASE WHEN operating_allocate = 1 THEN 'operating_allocate' WHEN operating = 0 THEN record_type WHEN record_type = 'in' THEN 'operating_income' ELSE 'operating_expense' END"
 )
 
-func operatingGold(typ string) bool { return typ == GoldOperatingIncome || typ == GoldOperatingExpense }
+func operatingGold(typ string) bool {
+	return operatingMovement(typ) || typ == GoldOperatingAllocate
+}
+
+func operatingMovement(typ string) bool {
+	return typ == GoldOperatingIncome || typ == GoldOperatingExpense
+}
+
+func isAllocation(typ string) bool { return typ == GoldAllocate || typ == GoldOperatingAllocate }
 
 func goldDirection(typ string) string {
 	switch typ {
@@ -22,6 +31,8 @@ func goldDirection(typ string) string {
 		return GoldIn
 	case GoldOperatingExpense:
 		return GoldOut
+	case GoldOperatingAllocate:
+		return GoldAllocate
 	default:
 		return typ
 	}
@@ -31,7 +42,7 @@ func requireOperatingAccount(ctx context.Context, tx *sql.Tx, code string) error
 	var enabled bool
 	err := tx.QueryRowContext(ctx, "SELECT enabled FROM companies WHERE account_code = ?", code).Scan(&enabled)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !enabled) {
-		return fmt.Errorf("%w: 请选择启用中的公司账户", ErrBadRequest)
+		return fmt.Errorf("%w: 请选择启用中的组织账户", ErrBadRequest)
 	}
 	return err
 }
@@ -63,6 +74,7 @@ type Company struct {
 	Name        string `json:"name"`
 	AccountCode string `json:"accountCode"`
 	Enabled     bool   `json:"enabled"`
+	Department  string `json:"department"`
 }
 
 type CompanyCard struct {
@@ -100,7 +112,7 @@ type rowsQuerier interface {
 }
 
 func companyCards(ctx context.Context, db rowsQuerier, id string) ([]CompanyCard, error) {
-	query := `SELECT c.id,c.name,c.account_code,c.enabled,r.name,r.balance FROM companies c JOIN residents r ON r.code=c.account_code`
+	query := `SELECT c.id,c.name,c.account_code,c.enabled,c.department,r.name,r.balance FROM companies c JOIN residents r ON r.code=c.account_code`
 	var args []any
 	if id != "" {
 		query += " WHERE c.id=?"
@@ -114,7 +126,7 @@ func companyCards(ctx context.Context, db rowsQuerier, id string) ([]CompanyCard
 	cards := []CompanyCard{}
 	for rows.Next() {
 		var c CompanyCard
-		if err := rows.Scan(&c.ID, &c.Name, &c.AccountCode, &c.Enabled, &c.AccountName, &c.Balance); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.AccountCode, &c.Enabled, &c.Department, &c.AccountName, &c.Balance); err != nil {
 			return nil, err
 		}
 		c.Members = []CompanyMember{}
@@ -166,10 +178,18 @@ func (s *Store) companyPanel(ctx context.Context, session *CitySession) ([]Compa
 }
 
 func (s *Store) SaveCompany(ctx context.Context, in Company) (*AppState, error) {
+	return s.saveCompany(ctx, in, false)
+}
+
+func (s *Store) saveCompany(ctx context.Context, in Company, preserveDepartment bool) (*AppState, error) {
+	in.Department = strings.TrimSpace(in.Department)
+	if in.Department != "" && !validDepartment(in.Department) {
+		return nil, fmt.Errorf("%w: 请选择有效的对应部门", ErrBadRequest)
+	}
 	in.Name = strings.TrimSpace(in.Name)
 	in.AccountCode = normalizeCode(in.AccountCode)
 	if in.Name == "" || in.AccountCode == "" {
-		return nil, fmt.Errorf("%w: 请填写公司名称并选择常驻居民账户", ErrBadRequest)
+		return nil, fmt.Errorf("%w: 请填写组织名称并选择常驻居民账户", ErrBadRequest)
 	}
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		account, err := s.residentTx(ctx, tx, in.AccountCode)
@@ -177,7 +197,25 @@ func (s *Store) SaveCompany(ctx context.Context, in Company) (*AppState, error) 
 			return err
 		}
 		if account.Kind != KindNPC {
-			return fmt.Errorf("%w: 公司账户必须是常驻居民", ErrBadRequest)
+			return fmt.Errorf("%w: 组织账户必须是常驻居民", ErrBadRequest)
+		}
+		if preserveDepartment && in.ID != "" {
+			err := tx.QueryRowContext(ctx, "SELECT department FROM companies WHERE id=? AND account_code=?", in.ID, in.AccountCode).Scan(&in.Department)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: 组织不存在或账户已变更", ErrConflict)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if in.Department != "" && (in.ID == "" || in.Enabled) {
+			var occupied bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM companies WHERE department=? AND enabled=1 AND id<>?)", in.Department, in.ID).Scan(&occupied); err != nil {
+				return err
+			}
+			if occupied {
+				return fmt.Errorf("%w: %s已绑定其他启用组织", ErrConflict, in.Department)
+			}
 		}
 		if in.ID == "" {
 			var used bool
@@ -185,19 +223,19 @@ func (s *Store) SaveCompany(ctx context.Context, in Company) (*AppState, error) 
 				return err
 			}
 			if used {
-				return fmt.Errorf("%w: 该账户已绑定公司", ErrConflict)
+				return fmt.Errorf("%w: 该账户已绑定组织", ErrConflict)
 			}
-			_, err = tx.ExecContext(ctx, "INSERT INTO companies(id,name,account_code,enabled) VALUES(?,?,?,1)", randomToken(), in.Name, in.AccountCode)
+			_, err = tx.ExecContext(ctx, "INSERT INTO companies(id,name,account_code,enabled,department) VALUES(?,?,?,1,?)", randomToken(), in.Name, in.AccountCode, in.Department)
 		} else {
 			var res sql.Result
-			res, err = tx.ExecContext(ctx, "UPDATE companies SET name=?,enabled=? WHERE id=? AND account_code=?", in.Name, in.Enabled, in.ID, in.AccountCode)
+			res, err = tx.ExecContext(ctx, "UPDATE companies SET name=?,enabled=?,department=? WHERE id=? AND account_code=?", in.Name, in.Enabled, in.Department, in.ID, in.AccountCode)
 			if err == nil {
 				n, e := res.RowsAffected()
 				if e != nil {
 					return e
 				}
 				if n == 0 {
-					return fmt.Errorf("%w: 公司不存在或账户已变更", ErrConflict)
+					return fmt.Errorf("%w: 组织不存在或账户已变更", ErrConflict)
 				}
 			}
 		}
@@ -208,7 +246,7 @@ func (s *Store) SaveCompany(ctx context.Context, in Company) (*AppState, error) 
 		if err != nil {
 			return err
 		}
-		return s.insertAudit(ctx, tx, "company.save", "公司配置："+in.Name+"（"+in.AccountCode+"）", operator, s.nowString())
+		return s.insertAudit(ctx, tx, "company.save", "城邦组织配置："+in.Name+"（"+in.AccountCode+"）", operator, s.nowString())
 	})
 	if err != nil {
 		return nil, err
@@ -234,7 +272,7 @@ func (s *Store) SaveCompanyMember(ctx context.Context, in MemberInput) (*AppStat
 			return err
 		}
 		if !enabled {
-			return fmt.Errorf("%w: 公司已停用", ErrBadRequest)
+			return fmt.Errorf("%w: 组织已停用", ErrBadRequest)
 		}
 		var code, name string
 		var canceled bool
@@ -256,7 +294,7 @@ func (s *Store) SaveCompanyMember(ctx context.Context, in MemberInput) (*AppStat
 				return err
 			}
 			if duplicate {
-				return fmt.Errorf("%w: 该成员本场已在此公司登记", ErrConflict)
+				return fmt.Errorf("%w: 该成员本场已在此组织登记", ErrConflict)
 			}
 			_, err = tx.ExecContext(ctx, `INSERT INTO company_members(id,company_id,travel_id,work_minutes) VALUES(?,?,?,?)
     ON CONFLICT(company_id,travel_id) DO UPDATE SET removed=0,work_minutes=excluded.work_minutes`, randomToken(), in.CompanyID, in.TravelID, in.WorkMinutes)
@@ -277,7 +315,7 @@ func (s *Store) SaveCompanyMember(ctx context.Context, in MemberInput) (*AppStat
 		if err != nil {
 			return err
 		}
-		return s.insertAudit(ctx, tx, "company.member", "公司成员登记："+company+" · "+name+"（"+code+"）", session.Operator, s.nowString())
+		return s.insertAudit(ctx, tx, "company.member", "组织成员登记："+company+" · "+name+"（"+code+"）", session.Operator, s.nowString())
 	})
 	if err != nil {
 		return nil, err

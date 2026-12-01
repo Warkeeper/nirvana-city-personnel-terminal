@@ -128,14 +128,16 @@ type TodayStats struct {
 }
 
 type AppState struct {
-	CSRFToken          string     `json:"csrfToken,omitempty"`
-	Session            SessionDTO `json:"session"`
-	HistoricalPlayers  []RoleDTO  `json:"historicalPlayers"`
-	Stats              TodayStats `json:"stats"`
-	ServerTime         string     `json:"serverTime"`
-	SchemaVersion      int        `json:"schemaVersion"`
-	Operator           string     `json:"operator"`
-	DefaultVisibleNPCs []string   `json:"defaultVisibleNpcCodes"`
+	CSRFToken            string           `json:"csrfToken,omitempty"`
+	OperatingDepartments []string         `json:"operatingDepartments"`
+	IdentityResult       *IdentityPreview `json:"identityResult,omitempty"`
+	Session              SessionDTO       `json:"session"`
+	HistoricalPlayers    []RoleDTO        `json:"historicalPlayers"`
+	Stats                TodayStats       `json:"stats"`
+	ServerTime           string           `json:"serverTime"`
+	SchemaVersion        int              `json:"schemaVersion"`
+	Operator             string           `json:"operator"`
+	DefaultVisibleNPCs   []string         `json:"defaultVisibleNpcCodes"`
 }
 
 type Sheet struct {

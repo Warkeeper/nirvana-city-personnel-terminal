@@ -181,6 +181,11 @@ func (s *Store) migrate(ctx context.Context) error {
 				return err
 			}
 		}
+		if current < 8 {
+			if err := migrateCityOperations(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if err := s.cleanupDuplicateActiveTravelRecordsTx(ctx, tx); err != nil {
 			return err
 		}

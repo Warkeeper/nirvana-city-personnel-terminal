@@ -154,7 +154,7 @@ func (s *Store) EnterPlayer(ctx context.Context, in EnterResidentInput) (*AppSta
 		if err := s.ensureResidentTx(ctx, tx, in.Code, in.Name, KindPlayer, in.Balance, in.Identity, in.Remark, now); err != nil {
 			return err
 		}
-		if err := s.setIdentityIfChangedTx(ctx, tx, in.Code, in.Identity, session.Operator, now); err != nil {
+		if _, err := s.changeIdentityTx(ctx, tx, in.Code, in.Identity, session.Operator, now, nil); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO travel_records(
@@ -227,7 +227,7 @@ func (s *Store) UpsertNPC(ctx context.Context, in NPCInput) (*AppState, error) {
 		if err := s.ensureResidentTx(ctx, tx, in.Code, in.Name, KindNPC, in.Balance, in.Identity, in.Remark, now); err != nil {
 			return err
 		}
-		if err := s.setIdentityIfChangedTx(ctx, tx, in.Code, in.Identity, operator, now); err != nil {
+		if _, err := s.changeIdentityTx(ctx, tx, in.Code, in.Identity, operator, now, nil); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO npc_panel_state(resident_code, visible, updated_at)
@@ -307,6 +307,7 @@ func (s *Store) UpdateResident(ctx context.Context, oldCode, newCode, name, rema
 		}
 		for _, stmt := range []string{
 			"UPDATE identity_history SET resident_code = ? WHERE resident_code = ?",
+			"UPDATE resident_operating_stages SET resident_code = ? WHERE resident_code = ?",
 			"UPDATE gold_records SET resident_code = ? WHERE resident_code = ?",
 			"UPDATE travel_records SET resident_code = ? WHERE resident_code = ?",
 			"UPDATE companies SET account_code = ? WHERE account_code = ?",
@@ -328,24 +329,33 @@ func (s *Store) UpdateResident(ctx context.Context, oldCode, newCode, name, rema
 }
 
 func (s *Store) SetIdentity(ctx context.Context, code, identity string) (*AppState, error) {
+	return s.setIdentity(ctx, code, identity, nil)
+}
+
+func (s *Store) setIdentity(ctx context.Context, code, identity string, expected *IdentityPreview) (*AppState, error) {
 	code = normalizeCode(code)
 	identity = normalizeIdentity(identity)
 	if code == "" {
 		return nil, fmt.Errorf("%w: code is required", ErrBadRequest)
 	}
 	now := s.nowString()
+	var result *IdentityPreview
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		session, _ := s.currentSessionTx(ctx, tx)
-		operator := ""
-		if session != nil {
-			operator = session.Operator
+		operator, err := s.goldOperatorTx(ctx, tx)
+		if err != nil {
+			return err
 		}
-		return s.setIdentityIfChangedTx(ctx, tx, code, identity, operator, now)
+		result, err = s.changeIdentityTx(ctx, tx, code, identity, operator, now, expected)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return s.State(ctx, "")
+	state, err := s.State(ctx, "")
+	if err == nil {
+		state.IdentityResult = result
+	}
+	return state, err
 }
 
 func (s *Store) DeleteIdentityHistory(ctx context.Context, id int64) (*AppState, error) {
@@ -418,7 +428,7 @@ func (s *Store) CreateGoldRecord(ctx context.Context, in GoldInput) (*AppState, 
 			}
 		}
 		remark := in.Remark
-		if in.Type == GoldAllocate {
+		if isAllocation(in.Type) {
 			reason := in.AllocateCategory
 			if reason == "" || reason == "自定义" {
 				reason = in.AllocateReason
@@ -637,10 +647,11 @@ func (s *Store) SetNPCVisible(ctx context.Context, code string, visible bool) (*
 
 func (s *Store) State(ctx context.Context, csrfToken string) (*AppState, error) {
 	state := &AppState{
-		CSRFToken:          csrfToken,
-		DefaultVisibleNPCs: append([]string(nil), DefaultVisibleNPCCodes...),
-		ServerTime:         s.nowString(),
-		SchemaVersion:      s.SchemaVersion(ctx),
+		OperatingDepartments: operatingDepartments,
+		CSRFToken:            csrfToken,
+		DefaultVisibleNPCs:   append([]string(nil), DefaultVisibleNPCCodes...),
+		ServerTime:           s.nowString(),
+		SchemaVersion:        s.SchemaVersion(ctx),
 	}
 	session, err := s.currentSession(ctx)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -827,16 +838,17 @@ func (s *Store) Summary(ctx context.Context, code string) (map[string]any, error
 	}
 	defer rows.Close()
 	result := map[string]any{
-		"balance":            balance,
-		"in":                 int64(0),
-		"out":                int64(0),
-		"forfeit":            int64(0),
-		"allocate":           int64(0),
-		GoldOperatingIncome:  int64(0),
-		GoldOperatingExpense: int64(0),
-		"net":                int64(0),
-		"count":              0,
-		"voided":             0,
+		"balance":             balance,
+		"in":                  int64(0),
+		"out":                 int64(0),
+		"forfeit":             int64(0),
+		"allocate":            int64(0),
+		GoldOperatingIncome:   int64(0),
+		GoldOperatingExpense:  int64(0),
+		GoldOperatingAllocate: int64(0),
+		"net":                 int64(0),
+		"count":               0,
+		"voided":              0,
 	}
 	for rows.Next() {
 		var typ string
@@ -851,7 +863,7 @@ func (s *Store) Summary(ctx context.Context, code string) (map[string]any, error
 			continue
 		}
 		switch typ {
-		case GoldOperatingIncome, GoldOperatingExpense:
+		case GoldOperatingIncome, GoldOperatingExpense, GoldOperatingAllocate:
 			result[typ] = result[typ].(int64) + abs64(amount)
 		case GoldIn:
 			result["in"] = result["in"].(int64) + abs64(amount)
@@ -903,6 +915,11 @@ func (s *Store) ensureResidentTx(ctx context.Context, tx *sql.Tx, code, name, ki
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO identity_history(resident_code, resident_name_snapshot, identity, occurred_at)
 			VALUES(?, ?, ?, ?)`, code, name, identity, now)
+		if err == nil && kind == KindPlayer {
+			if department, rule := incomeStage(identity); department != "" {
+				_, err = tx.ExecContext(ctx, "INSERT INTO resident_operating_stages(resident_code,department,stage) VALUES(?,?,?)", code, department, rule.stage)
+			}
+		}
 		return err
 	}
 	if err != nil {
@@ -933,28 +950,6 @@ func appendProfileChangeNotes(remark string, notes []string) string {
 	}
 	return remark + "；" + strings.Join(clean, "；")
 }
-func (s *Store) setIdentityIfChangedTx(ctx context.Context, tx *sql.Tx, code, identity, operator, now string) error {
-	var name, current string
-	err := tx.QueryRowContext(ctx, "SELECT name, identity_current FROM residents WHERE code = ?", code).Scan(&name, &current)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if current == identity {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE residents SET identity_current = ?, updated_at = ? WHERE code = ?", identity, now, code); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO identity_history(resident_code, resident_name_snapshot, identity, occurred_at)
-		VALUES(?, ?, ?, ?)`, code, name, identity, now); err != nil {
-		return err
-	}
-	return s.insertAudit(ctx, tx, "identity.set", fmt.Sprintf("身份变更：%s(%s) -> %s", name, code, identity), operator, now)
-}
-
 func (s *Store) residentTx(ctx context.Context, tx *sql.Tx, code string) (residentRow, error) {
 	var row residentRow
 	err := tx.QueryRowContext(ctx, "SELECT code, name, kind, balance, identity_current, remark FROM residents WHERE code = ?", code).
@@ -1469,7 +1464,7 @@ func normalizeIdentity(identity string) string {
 
 func validGoldType(typ string) bool {
 	switch typ {
-	case GoldIn, GoldOut, GoldForfeit, GoldAllocate, GoldOperatingIncome, GoldOperatingExpense:
+	case GoldIn, GoldOut, GoldForfeit, GoldAllocate, GoldOperatingIncome, GoldOperatingExpense, GoldOperatingAllocate:
 		return true
 	default:
 		return false
@@ -1497,6 +1492,8 @@ func goldTypeLabel(typ string) string {
 		return "运营收入"
 	case GoldOperatingExpense:
 		return "运营支出"
+	case GoldOperatingAllocate:
+		return "运营拨付"
 	case GoldAllocate:
 		return "拨付"
 	default:

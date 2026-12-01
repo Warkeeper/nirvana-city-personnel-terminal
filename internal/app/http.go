@@ -57,6 +57,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/residents/npc", s.writeHandler(s.handleUpsertNPC))
 	mux.HandleFunc("/api/v1/residents/", s.writeHandler(s.handleResidentPath))
 	mux.HandleFunc("/api/v1/identity", s.writeHandler(s.handleSetIdentity))
+	mux.HandleFunc("/api/v1/identity/preview", s.handleIdentityPreview)
 	mux.HandleFunc("/api/v1/identity/history/", s.writeHandler(s.handleIdentityHistoryPath))
 	mux.HandleFunc("/api/v1/gold/records/query", s.handleQueryGoldRecords)
 	mux.HandleFunc("/api/v1/gold/records", s.writeHandler(s.handleCreateGoldRecord))
@@ -185,19 +186,31 @@ func (s *Server) handleResidentPath(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
+func (s *Server) handleIdentityPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	q := r.URL.Query()
+	preview, err := s.store.PreviewIdentity(r.Context(), q.Get("code"), q.Get("identity"))
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, preview, err)
+}
+
 func (s *Server) handleSetIdentity(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w)
 		return
 	}
 	var in struct {
-		Code     string `json:"code"`
-		Identity string `json:"identity"`
+		Code     string           `json:"code"`
+		Identity string           `json:"identity"`
+		Preview  *IdentityPreview `json:"preview"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	state, err := s.store.SetIdentity(r.Context(), in.Code, in.Identity)
+	state, err := s.store.setIdentity(r.Context(), in.Code, in.Identity, in.Preview)
 	respond(w, state, err)
 }
 

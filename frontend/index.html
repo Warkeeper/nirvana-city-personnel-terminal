@@ -981,6 +981,14 @@
             opacity: .72;
         }
 
+        .identity-income-preview {
+            margin-top: 10px;
+            padding: 10px 12px;
+            border-left: 3px solid var(--el-color-primary, #409eff);
+            line-height: 1.6;
+            overflow-wrap: anywhere;
+        }
+        .identity-income-preview p { margin: 2px 0; }
         .identity-history {
             max-height: 200px;
             overflow: auto;
@@ -1471,9 +1479,9 @@
             <el-table-column prop="operator" label="操作员" min-width="100" show-overflow-tooltip>
                 <template slot-scope="s">{{ s.row.operator || '-' }}</template>
             </el-table-column>
-            <el-table-column v-if="!needsImport && ledgerRecords.some(r => r.transferId || r.typeCode==='operating_income' || r.typeCode==='operating_expense')" label="操作" width="80">
+            <el-table-column v-if="!needsImport && ledgerRecords.some(canVoidLedgerRecord)" label="操作" width="80">
                 <template slot-scope="s">
-                    <el-button v-if="(s.row.transferId || s.row.typeCode==='operating_income' || s.row.typeCode==='operating_expense') && !s.row.voided" size="mini" type="danger" @click="voidRecord(s.row)">作废</el-button>
+                    <el-button v-if="canVoidLedgerRecord(s.row) && !s.row.voided" size="mini" type="danger" @click="voidRecord(s.row)">作废</el-button>
                 </template>
             </el-table-column>
         </el-table>
@@ -1631,21 +1639,22 @@
     <section class="role-section company-section">
         <div class="role-section-header">
             <div class="role-section-title">
-                <h3>公司运营</h3>
+                <h3>城邦运营</h3>
                 <el-button size="mini" plain
                            aria-controls="company-config-action company-panel-content"
                            :aria-expanded="companiesCollapsed ? 'false' : 'true'"
-                           :aria-label="(companiesCollapsed ? '展开' : '收起') + '公司运营'"
+                           :aria-label="(companiesCollapsed ? '展开' : '收起') + '城邦运营'"
                            @click="companiesCollapsed = !companiesCollapsed">{{ companiesCollapsed ? '展开' : '收起' }}</el-button>
             </div>
-            <el-button id="company-config-action" v-show="!companiesCollapsed" size="small" icon="el-icon-plus" @click="openCompanyConfig()">配置新公司</el-button>
+            <el-button id="company-config-action" v-show="!companiesCollapsed" size="small" icon="el-icon-plus" @click="openCompanyConfig()">配置城邦组织</el-button>
         </div>
         <div id="company-panel-content" v-show="!companiesCollapsed">
-            <el-card v-if="!session.companies.length" shadow="never">尚未配置公司</el-card>
+            <el-card v-if="!session.companies.length" shadow="never">尚未配置城邦组织</el-card>
             <el-card v-for="company in session.companies" :key="company.id" shadow="never" class="company-card">
                 <div class="company-card-header">
                     <div>
                         <strong>{{ company.name }}</strong>
+                        <el-tag v-if="company.department" size="mini" effect="plain">{{ company.department }}</el-tag>
                         <el-tag v-if="!company.enabled" size="mini" type="info">已停用</el-tag>
                         <div class="company-account">{{ company.accountName }} #{{ company.accountCode }} · 余额 {{ company.balance }} 根</div>
                     </div>
@@ -1653,6 +1662,7 @@
                         <el-button size="mini" :disabled="needsImport || !company.enabled" @click="openCompanyMember(company)">登记成员</el-button>
                         <el-button size="mini" type="success" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_income')">运营收入</el-button>
                         <el-button size="mini" type="warning" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_expense')">运营支出</el-button>
+                        <el-button size="mini" type="primary" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_allocate')">运营拨付</el-button>
                         <el-button size="mini" @click="openCompanyHistory(company)">场次历史</el-button>
                         <el-button size="mini" @click="openCompanyConfig(company)">配置</el-button>
                     </div>
@@ -1673,13 +1683,19 @@
         </div>
     </section>
 
-    <el-dialog :title="companyForm.id ? '公司配置' : '配置新公司'" :visible.sync="companyConfigVisible" width="min(460px, 94vw)" :close-on-click-modal="false">
+    <el-dialog :title="companyForm.id ? '城邦组织配置' : '配置城邦组织'" :visible.sync="companyConfigVisible" width="min(460px, 94vw)" :close-on-click-modal="false">
         <el-form label-position="top">
-            <el-form-item label="公司名称"><el-input v-model.trim="companyForm.name" maxlength="255"></el-input></el-form-item>
-            <el-form-item label="公司账户">
+            <el-form-item label="组织名称"><el-input v-model.trim="companyForm.name" maxlength="255"></el-input></el-form-item>
+            <el-form-item label="组织账户">
                 <span v-if="companyForm.id">{{ companyForm.accountName }} #{{ companyForm.accountCode }}</span>
                 <el-select v-else v-model="companyForm.accountCode" filterable remote :remote-method="searchCompanyAccounts" placeholder="搜索常驻居民姓名或编号" style="width:100%">
                     <el-option v-for="r in companyAccounts" :key="r.code" :value="r.code" :label="r.name+' #'+r.code" :disabled="session.companies.some(c => c.accountCode===r.code)"></el-option>
+                </el-select>
+            </el-form-item>
+            <el-form-item label="对应部门">
+                <el-select v-model="companyForm.department" clearable placeholder="可选，选择收入对应的部门" style="width:100%">
+                    <el-option v-for="dept in operatingDepartments" :key="dept" :label="dept" :value="dept"
+                               :disabled="companyForm.enabled && session.companies.some(c => c.id!==companyForm.id && c.enabled && c.department===dept)"></el-option>
                 </el-select>
             </el-form-item>
             <el-form-item v-if="companyForm.id" label="运营状态"><el-switch v-model="companyForm.enabled" active-text="启用" inactive-text="停用"></el-switch></el-form-item>
@@ -2022,7 +2038,7 @@
     </el-dialog>
     <!-- ===== 操作弹窗 ===== -->
     <el-dialog
-            :title="goldCompanyName ? goldCompanyName+' · '+(operateType==='operating_income'?'运营收入':'运营支出') : '金条业务办理'"
+            :title="companyGoldTitle"
             :visible.sync="operateVisible"
             width="460px"
             custom-class="gold-operate-dialog"
@@ -2073,7 +2089,8 @@
                 </transition>
             </el-form-item>
 
-            <el-form-item v-if="operateType==='allocate'" label="拨付类型">
+            <div v-if="operateType==='operating_allocate'" class="dialog-tip">运营拨付计入城邦当日支出，组织余额变动为 0 根。</div>
+            <el-form-item v-if="isAllocation" label="拨付类型">
                 <el-radio-group v-model="allocateCategory" size="small" class="allocate-type-group">
                     <el-radio-button label="工资">工资</el-radio-button>
                     <el-radio-button label="任务">任务</el-radio-button>
@@ -2090,13 +2107,13 @@
                 </el-input>
             </el-form-item>
 
-            <el-form-item v-if="!(operateType==='allocate' && allocateCategory==='自定义')" class="compact-inline-item">
+            <el-form-item v-if="!(isAllocation && allocateCategory==='自定义')" class="compact-inline-item">
                 <span class="inline-label">备注说明</span>
                 <el-autocomplete
                         class="inline-input"
                         v-model="operateRemark"
                         prefix-icon="el-icon-edit"
-                        :placeholder="operateType==='allocate' ? '可选：对本次拨付补充说明' : '请输入本次操作的备注信息（可选）'"
+                        :placeholder="isAllocation ? '可选：对本次拨付补充说明' : '请输入本次操作的备注信息（可选）'"
                         :fetch-suggestions="balanceOperateRemarkQuerySearch"
                         trigger-on-focus
                         clearable>
@@ -2114,7 +2131,7 @@
     <el-dialog
             title="身份管理"
             :visible.sync="identityVisible"
-            width="560px"
+            width="min(560px, 94vw)"
     >
         <div class="summary-row"><strong>当前身份：</strong>{{ currentRole?.identityCurrent || '未设置' }}</div>
         <div style="margin:12px 0 6px;color:#909399;">历史身份记录</div>
@@ -2161,11 +2178,20 @@
                 <span class="balance-label">新身份预览：</span>
                 <span class="balance-value">{{ selectedIdentityPreview || (identityDepartment === '其它' ? '请输入完整身份' : '请选择部门和状态') }}</span>
             </div>
+            <div class="identity-income-preview" aria-live="polite">
+                <p v-if="currentRole?.type==='player'">实习完成 +2 根，正式员工 +10 根。每人每部门每阶段限一次。</p>
+                <template v-if="hasIdentityPreview">
+                    <strong>{{ identityOutcomeText(identityPreview) }}</strong>
+                    <p v-if="identityPreview.remark">流水备注：{{ identityPreview.remark }}</p>
+                </template>
+                <span v-else-if="identityPreviewError">{{ identityPreviewError }} <el-button type="text" @click="loadIdentityPreview">重新预览</el-button></span>
+                <span v-else-if="identityPreviewQuery">正在核对入账信息…</span>
+            </div>
         </el-form>
 
         <span slot="footer" class="dialog-footer">
             <el-button @click="identityVisible=false">取 消</el-button>
-            <el-button type="primary" @click="submitIdentity">提 交</el-button>
+            <el-button type="primary" :loading="identitySubmitting" :disabled="!hasIdentityPreview" @click="submitIdentity">提 交</el-button>
         </span>
     </el-dialog>
 
@@ -2199,6 +2225,7 @@
         <div class="summary-row"><strong>取出：</strong>{{ summary.out }}</div>
         <div class="summary-row"><strong>运营收入：</strong>{{ summary.operating_income }}</div>
         <div class="summary-row"><strong>运营支出：</strong>{{ summary.operating_expense }}</div>
+        <div class="summary-row"><strong>运营拨付：</strong>{{ summary.operating_allocate }}</div>
         <div class="summary-row"><strong>罚没：</strong>{{ summary.forfeit }}</div>
         <div class="summary-row"><strong>拨付：</strong>{{ summary.allocate }}</div>
         <div class="summary-row"><strong>净变化：</strong>{{ summary.net }}</div>

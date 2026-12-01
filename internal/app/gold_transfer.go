@@ -27,7 +27,7 @@ func (s *Store) goldOperatorTx(ctx context.Context, tx *sql.Tx) (string, error) 
 
 func postGoldTx(ctx context.Context, tx *sql.Tx, resident residentRow, typ string, quantity int64, remark, transferID, operator, now string) error {
 	amount := signedGoldAmount(typ, quantity)
-	affects := typ != GoldAllocate
+	affects := !isAllocation(typ)
 	balance := resident.Balance
 	if affects {
 		if (amount > 0 && balance > math.MaxInt64-amount) || (amount < 0 && balance < math.MinInt64-amount) {
@@ -40,9 +40,9 @@ func postGoldTx(ctx context.Context, tx *sql.Tx, resident residentRow, typ strin
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO gold_records(
 		resident_code, resident_name_snapshot, identity_snapshot, record_type, amount, balance_after,
-		remark, transfer_id, operating, affect_balance, voided, balance_reverted, operator, occurred_at
-	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
-		resident.Code, resident.Name, resident.Identity, goldDirection(typ), amount, balance, remark, transferID, operatingGold(typ), boolInt(affects), operator, now)
+		remark, transfer_id, operating, operating_allocate, affect_balance, voided, balance_reverted, operator, occurred_at
+	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+		resident.Code, resident.Name, resident.Identity, goldDirection(typ), amount, balance, remark, transferID, operatingMovement(typ), typ == GoldOperatingAllocate, boolInt(affects), operator, now)
 	return err
 }
 

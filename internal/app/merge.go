@@ -89,6 +89,25 @@ func (s *Store) MergeWorkbook(ctx context.Context, path string) (*MergeReport, e
 		if err := s.mergeIdentityHistory(ctx, tx, book.Sheets["身份历史"], report); err != nil {
 			return err
 		}
+		if err := rememberExistingStages(ctx, tx); err != nil {
+			return err
+		}
+		for _, row := range book.Sheets["数据库"].Rows {
+			raw := textCell(row, "已达成运营阶段")
+			if raw == "" {
+				continue
+			}
+			code := textCell(row, "编号")
+			for _, identity := range strings.Split(raw, "、") {
+				department, rule := incomeStage(identity)
+				if department == "" || textCell(row, "常驻居民/城邦居民") != "城邦居民" {
+					return mergeCellError("数据库", row.Index, "已达成运营阶段", "需要城邦居民和有效的部门阶段")
+				}
+				if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO resident_operating_stages(resident_code,department,stage) VALUES(?,?,?)", code, department, rule.stage); err != nil {
+					return err
+				}
+			}
+		}
 		if sheet := book.Sheets["公司配置"]; sheet != nil {
 			if err := s.mergeCompanies(ctx, tx, sheet, report); err != nil {
 				return err
@@ -356,7 +375,7 @@ func (s *Store) mergeGoldRecords(ctx context.Context, tx *sql.Tx, sheet *XLSXShe
 		if err != nil {
 			return err
 		}
-		affectBalance := recordType != GoldAllocate
+		affectBalance := !isAllocation(recordType)
 		balanceReverted := voided && affectBalance
 		var id int64
 		transferID := textCell(row, "转账编号")
@@ -369,13 +388,13 @@ func (s *Store) mergeGoldRecords(ctx context.Context, tx *sql.Tx, sheet *XLSXShe
 				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM companies WHERE account_code=?)", code).Scan(&found); err != nil {
 					return err
 				}
-				if !found || amount == 0 || (recordType == GoldOperatingIncome) != (amount > 0) {
+				if !found || amount == 0 || (recordType == GoldOperatingExpense) != (amount < 0) {
 					return mergeCellError(sheet.Name, row.Index, "类型", "运营流水的账户或金额方向无效")
 				}
 			}
 			err = tx.QueryRowContext(ctx, `SELECT id FROM gold_records
-				WHERE transfer_id = '' AND resident_code = ? AND occurred_at = ? AND record_type = ? AND operating=? AND amount = ?
-				ORDER BY id LIMIT 1 OFFSET ?`, code, occurredAt, goldDirection(recordType), operatingGold(recordType), amount, offset).Scan(&id)
+				WHERE transfer_id = '' AND resident_code = ? AND occurred_at = ? AND (`+goldTypeSQL+`)=? AND amount = ?
+				ORDER BY id LIMIT 1 OFFSET ?`, code, occurredAt, recordType, amount, offset).Scan(&id)
 		} else {
 			if _, err := requireTextCodeCell(sheet.Name, row, "转账编号"); err != nil {
 				return err
@@ -397,9 +416,9 @@ func (s *Store) mergeGoldRecords(ctx context.Context, tx *sql.Tx, sheet *XLSXShe
 		if errors.Is(err, sql.ErrNoRows) {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO gold_records(
 				resident_code, resident_name_snapshot, identity_snapshot, record_type, amount,
-				balance_after, remark, affect_balance, voided, balance_reverted, operator, occurred_at, transfer_id, operating
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				code, name, identity, goldDirection(recordType), amount, balance, remark, boolInt(affectBalance), boolInt(voided), boolInt(balanceReverted), operator, occurredAt, transferID, operatingGold(recordType)); err != nil {
+				balance_after, remark, affect_balance, voided, balance_reverted, operator, occurred_at, transfer_id, operating, operating_allocate
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				code, name, identity, goldDirection(recordType), amount, balance, remark, boolInt(affectBalance), boolInt(voided), boolInt(balanceReverted), operator, occurredAt, transferID, operatingMovement(recordType), recordType == GoldOperatingAllocate); err != nil {
 				return err
 			}
 			report.addInserted(sheet.Name)
@@ -748,10 +767,12 @@ func parseMergeGoldType(sheet string, row XLSXRow) (string, error) {
 		return GoldOperatingIncome, nil
 	case "运营支出":
 		return GoldOperatingExpense, nil
+	case "运营拨付":
+		return GoldOperatingAllocate, nil
 	case "拨付":
 		return GoldAllocate, nil
 	default:
-		return "", mergeCellError(sheet, row.Index, "类型", "必须是 存入/取出/罚没/拨付/运营收入/运营支出")
+		return "", mergeCellError(sheet, row.Index, "类型", "必须是 存入/取出/罚没/拨付/运营收入/运营支出/运营拨付")
 	}
 }
 

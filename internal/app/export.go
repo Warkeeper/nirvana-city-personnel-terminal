@@ -28,8 +28,27 @@ func (s *Store) ExportData(ctx context.Context) (*ExportData, error) {
 	if err != nil {
 		return nil, err
 	}
+	stages := map[string][]string{}
+	rows, err := tx.QueryContext(ctx, "SELECT resident_code,department||stage FROM resident_operating_stages ORDER BY resident_code,department,stage")
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var code, identity string
+		if err := rows.Scan(&code, &identity); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		stages[code] = append(stages[code], identity)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	data := &ExportData{}
-	data.Sheets = append(data.Sheets, s.databaseSheet(residents, historyTexts))
+	data.Sheets = append(data.Sheets, s.databaseSheet(residents, historyTexts, stages))
 	goldSheet, err := s.goldSheet(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -72,10 +91,10 @@ func (s *Store) ExportData(ctx context.Context) (*ExportData, error) {
 	return data, nil
 }
 
-func (s *Store) databaseSheet(residents []residentRow, historyTexts map[string][]string) Sheet {
+func (s *Store) databaseSheet(residents []residentRow, historyTexts, stages map[string][]string) Sheet {
 	sheet := Sheet{
 		Name:    "数据库",
-		Columns: []string{"姓名", "编号", "金条余额", "常驻居民/城邦居民", "当前身份", "历史身份记录", "备注"},
+		Columns: []string{"姓名", "编号", "金条余额", "常驻居民/城邦居民", "当前身份", "历史身份记录", "备注", "已达成运营阶段"},
 	}
 	for _, resident := range residents {
 		kind := "城邦居民"
@@ -89,6 +108,7 @@ func (s *Store) databaseSheet(residents []residentRow, historyTexts map[string][
 			"常驻居民/城邦居民": kind,
 			"当前身份":      resident.Identity,
 			"历史身份记录":    strings.Join(historyTexts[resident.Code], ","),
+			"已达成运营阶段":   strings.Join(stages[resident.Code], "、"),
 			"备注":        resident.Remark,
 		})
 	}

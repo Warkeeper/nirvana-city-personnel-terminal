@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -199,6 +200,15 @@ func TestOperatingGoldConcurrentRetry(t *testing.T) {
 	}
 }
 
+func removeCityOperationsSchema(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for _, stmt := range []string{"DROP INDEX idx_company_active_department", "ALTER TABLE companies DROP COLUMN department", "ALTER TABLE gold_records DROP COLUMN operating_allocate", "DROP TABLE resident_operating_stages"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestCompanyUpgradePreservesV6Ledger(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -206,10 +216,11 @@ func TestCompanyUpgradePreservesV6Ledger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	removeCityOperationsSchema(t, old.db)
 	for _, stmt := range []string{
 		"DROP TABLE company_members", "DROP TABLE companies",
 		"ALTER TABLE gold_records DROP COLUMN operating",
-		"UPDATE schema_migrations SET version=6 WHERE version=7",
+		"UPDATE schema_migrations SET version=6",
 		`INSERT INTO residents(code,name,kind,balance,created_at,updated_at) VALUES('001','甲','npc',6,'2026-11-01','2026-11-01'),('1','乙','npc',4,'2026-11-01','2026-11-01')`,
 		`INSERT INTO gold_records(id,resident_code,resident_name_snapshot,identity_snapshot,record_type,amount,balance_after,affect_balance,occurred_at,transfer_id) VALUES(41,'001','甲','','out',-4,6,1,'2026-11-01','pair'),(42,'1','乙','','in',4,4,1,'2026-11-01','pair')`,
 	} {
@@ -227,7 +238,7 @@ func TestCompanyUpgradePreservesV6Ledger(t *testing.T) {
 	}
 	defer upgraded.Close()
 	backups, err := filepath.Glob(filepath.Join(dir, "backups", "ncfms-migration-*.db"))
-	if err != nil || len(backups) != 1 || upgraded.SchemaVersion(ctx) != 7 {
+	if err != nil || len(backups) != 1 || upgraded.SchemaVersion(ctx) != schemaVersion {
 		t.Fatal(backups, err)
 	}
 	records, err := upgraded.loadGoldRecords(ctx)

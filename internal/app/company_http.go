@@ -10,11 +10,17 @@ func (s *Server) handleCompany(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
-	var in Company
+	var in struct {
+		Company
+		Department *string `json:"department"`
+	}
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	state, err := s.store.SaveCompany(r.Context(), in)
+	if in.Department != nil {
+		in.Company.Department = *in.Department
+	}
+	state, err := s.store.saveCompany(r.Context(), in.Company, in.Department == nil)
 	respond(w, state, err)
 }
 
@@ -38,7 +44,7 @@ func (s *Server) handleCompanyHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.URL.Query().Get("companyId")
 	if id == "" {
-		respond(w, nil, fmt.Errorf("%w: 请选择公司", ErrBadRequest))
+		respond(w, nil, fmt.Errorf("%w: 请选择组织", ErrBadRequest))
 		return
 	}
 	members, err := companyMembers(r.Context(), s.store.db, "m.company_id=?", id)

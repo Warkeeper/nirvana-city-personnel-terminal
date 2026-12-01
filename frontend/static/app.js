@@ -159,6 +159,10 @@
             transferAmount: 1,
             transferRequest: null,
             identityVisible: false,
+            identityPreview: null,
+            identityPreviewRequest: 0,
+            identityPreviewError: '',
+            identitySubmitting: false,
             timeVisible: false,
             summaryVisible: false,
             addVisible: false,
@@ -244,7 +248,7 @@
             identityCustomDepartment: '',
             identityStage: '实习中',
             timeAddHours: 0.5,
-            departments: ['城防部', '保安部', '探险家公会', '物资部', '丧尸管理部', '自由人', '其它'],
+            operatingDepartments: [],
             enterTimeGroups: [
                 {label: '下午场', times: ['14:30', '15:00', '15:30', '16:00', '16:30', '17:00']},
                 {label: '晚上场', times: ['18:30', '19:00', '19:30', '20:00', '20:30', '21:00', '21:30', '22:00', '22:30', '23:00', '23:30']}
@@ -327,6 +331,19 @@
             identityDepartmentOptions() {
                 return this.departments.filter(dept => dept !== '自由人')
             },
+            departments() { return this.operatingDepartments.concat(['自由人', '其它']) },
+            isAllocation() { return this.operateType === 'allocate' || this.operateType === 'operating_allocate' },
+            companyGoldTitle() {
+                const labels = {operating_income:'运营收入', operating_expense:'运营支出', operating_allocate:'运营拨付'}
+                return this.goldCompanyName ? this.goldCompanyName+' · '+labels[this.operateType] : '金条业务办理'
+            },
+            identityPreviewQuery() {
+                if (!this.identityVisible || !this.currentRole || !this.selectedIdentityPreview) return ''
+                return new URLSearchParams({code:this.currentRole.code, identity:this.selectedIdentityPreview}).toString()
+            },
+            hasIdentityPreview() {
+                return this.identityPreview && this.identityPreview.code === this.currentRole?.code && this.identityPreview.identity === this.selectedIdentityPreview
+            },
             newResidentIdentityPreview() {
                 return this.newRoleDepartment ? this.buildIdentity(this.newRoleDepartment, '实习中', this.newRoleCustomDepartment) : ''
             },
@@ -369,6 +386,7 @@
                 return '自动同步正常，当前没有待发送变更'
             }
         },
+        watch: {identityPreviewQuery: 'loadIdentityPreview'},
         methods: {
             idempotencyKey() {
                 return `${Date.now()}-${Math.random().toString(16).slice(2)}`
@@ -390,13 +408,16 @@
                 const data = contentType.includes('application/json') ? await response.json() : await response.text()
                 if (!response.ok) {
                     const message = data && data.error ? data.error : `请求失败：${response.status}`
-                    throw new Error(message)
+                    const error = new Error(message)
+                    error.status = response.status
+                    throw error
                 }
                 return data
             },
             applyState(data) {
                 if (!data) return
                 if (data.csrfToken) this.csrfToken = data.csrfToken
+                if (data.operatingDepartments) this.operatingDepartments = data.operatingDepartments
                 if (data.session) {
                     this.session = Object.assign(createDefaultSession(), data.session)
                     this.theme = this.session.theme || this.theme || 'light'
@@ -793,7 +814,9 @@
                 return `${department}${stage}`
             },
             parseIdentityText(identityText) {
-                const raw = String(identityText || '').trim()
+                let raw = String(identityText || '').trim()
+                const endedDepartment = this.operatingDepartments.find(dept => raw === dept+'实习结束')
+                if (endedDepartment) raw = endedDepartment+'实习完成'
                 if (!raw || raw === '未设置') return {department: this.departments[0], stage: this.identityStages[0], customDepartment: ''}
                 if (raw === '自由人') return {department: '其它', stage: this.identityStages[0], customDepartment: raw}
                 const matchedStage = this.identityStages.find(x => raw.endsWith(x))
@@ -1188,8 +1211,8 @@
             },
             openCompanyConfig(c) {
                 this.companyAccounts = []
-                this.companyForm = c ? {id:c.id, name:c.name, accountName:c.accountName, accountCode:c.accountCode, enabled:c.enabled}
-                    : {id:'', name:'', accountCode:'', enabled:true}
+                this.companyForm = c ? {id:c.id, name:c.name, accountName:c.accountName, accountCode:c.accountCode, enabled:c.enabled, department:c.department}
+                    : {id:'', name:'', accountCode:'', enabled:true, department:''}
                 this.companyConfigVisible = true
             },
             async searchCompanyAccounts(q) {
@@ -1200,12 +1223,12 @@
                 } catch (err) { this.$message.error(err.message) }
             },
             async saveCompany() {
-                const {id, name, accountCode, enabled} = this.companyForm
-                if (!name || !accountCode) return this.$message.warning('请填写公司名称并选择账户')
+                const {id, name, accountCode, enabled, department} = this.companyForm
+                if (!name || !accountCode) return this.$message.warning('请填写组织名称并选择组织账户')
                 if (this.companySaving) return
                 this.companySaving = true
                 try {
-                    await this.write('/api/v1/companies', {id, name, accountCode, enabled})
+                    await this.write('/api/v1/companies', {id, name, accountCode, enabled, department})
                     this.companyConfigVisible = false
                 } catch (err) { this.$message.error(err.message) }
                 finally { this.companySaving = false }
@@ -1264,6 +1287,8 @@
                 this.operateVisible = true
             },
             openIdentityManage(r) {
+                this.identityPreview = null
+                this.identityPreviewError = ''
                 this.ensureResidentFields(r)
                 const parsed = this.parseIdentityText(this.currentRole.identityCurrent)
                 this.identityDepartment = parsed.department
@@ -1276,20 +1301,47 @@
                 this.timeAddHours = 0.5
                 this.timeVisible = true
             },
+            async loadIdentityPreview() {
+                const query = this.identityPreviewQuery
+                const request = ++this.identityPreviewRequest
+                this.identityPreview = null
+                this.identityPreviewError = ''
+                if (!query) return
+                try {
+                    const preview = await this.api('/api/v1/identity/preview?'+query)
+                    if (request === this.identityPreviewRequest && query === this.identityPreviewQuery) this.identityPreview = preview
+                } catch (err) {
+                    if (request === this.identityPreviewRequest && query === this.identityPreviewQuery) this.identityPreviewError = err.message
+                }
+            },
+            identityOutcomeText(p, saved = false) {
+                if (!p) return ''
+                if (p.reason === 'credit') return p.companyName+'（#'+p.accountCode+'）运营收入 +'+p.amount+' 根'
+                if (p.reason === 'unbound') return p.department+'缺少启用的收款组织，本次入账 0 根。'+(saved ? '已登记该阶段' : '提交后记为已达成')+'，可手工补记 '+p.stageAmount+' 根。'
+                if (p.reason === 'reached') return '此前已达成该部门的这一阶段，本次入账 0 根。'
+                if (p.reason === 'unchanged') return '身份未变，本次入账 0 根。'
+                return '本次身份变更不产生组织运营收入。'
+            },
+            canVoidLedgerRecord(record) {
+                return !!record.transferId || ['operating_income','operating_expense','operating_allocate'].includes(record.typeCode)
+            },
             async submitIdentity() {
+                if (this.identitySubmitting || !this.hasIdentityPreview) return
                 if (!this.identityDepartment) return this.$message.warning('请选择部门')
                 if (this.identityDepartment !== '自由人' && this.identityDepartment !== '其它' && !this.identityStage) return this.$message.warning('请选择状态')
                 if (this.identityDepartment === '其它' && !String(this.identityCustomDepartment || '').trim()) return this.$message.warning('请输入其它身份')
                 const identityText = this.buildIdentity(this.identityDepartment, this.identityStage, this.identityCustomDepartment)
                 const code = this.normalizeResidentCode(this.currentRole && this.currentRole.code)
+                this.identitySubmitting = true
                 try {
-                    await this.write('/api/v1/identity', {code: this.currentRole.code, identity: identityText})
+                    const data = await this.write('/api/v1/identity', {code, identity: identityText, preview:this.identityPreview})
                     await this.refreshMaintenanceSelectedByCode(code)
                     this.identityVisible = false
-                    this.$message.success('身份已更新')
+                    this.$message.success('身份已保存。'+this.identityOutcomeText(data.identityResult, true))
                 } catch (err) {
+                    if (err.status === 409) await this.loadIdentityPreview()
                     this.$message.error(err.message)
-                }
+                } finally { this.identitySubmitting = false }
             },
             async deleteIdentityHistory(idx) {
                 if (!this.currentRole || !Array.isArray(this.currentRole.identityHistoryItems)) return
@@ -1365,6 +1417,7 @@
                 try {
                     const message = r.transferId
                         ? `${r.remark}。两笔流水将一起作废，金条从收入人扣回并退还支出人。收入人扣回后可能出现负余额。`
+                        : ['allocate', 'operating_allocate'].includes(r.typeCode) ? '作废后撤回这笔拨付的城邦支出统计，账户余额变动为 0 根。确认作废？'
                         : '该操作将作废这条记录，并回退对应金额，是否继续？'
                     await this.$confirm(message, r.transferId ? '确认作废整笔转账' : '确认作废', {confirmButtonText: '确定作废', cancelButtonText: '取消', type: 'warning', distinguishCancelAndClose: true})
                     await this.write(`/api/v1/gold/records/${r.id}/void`, {})

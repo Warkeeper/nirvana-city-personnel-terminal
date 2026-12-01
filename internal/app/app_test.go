@@ -666,6 +666,7 @@ func TestMigrationFromV4AddsOutOfCityStorageAndBackup(t *testing.T) {
 	if _, err := seed.db.Exec("DROP TABLE out_of_city_records"); err != nil {
 		t.Fatal(err)
 	}
+	removeCityOperationsSchema(t, seed.db)
 	for _, stmt := range []string{"ALTER TABLE gold_records DROP COLUMN operating", "DROP INDEX idx_gold_transfer_direction", "ALTER TABLE gold_records DROP COLUMN transfer_id", "DROP TABLE gold_transfer_requests"} {
 		if _, err := seed.db.Exec(stmt); err != nil {
 			t.Fatal(err)
@@ -735,6 +736,7 @@ func TestMigrationDedupesActiveTravelRecordsAndCreatesUniqueIndex(t *testing.T) 
 	secondEnterAt := now.Add(2 * time.Minute).Format(time.RFC3339)
 	leaveAt := now.Add(2 * time.Hour).Format(time.RFC3339)
 	mustExec("DROP INDEX IF EXISTS idx_travel_records_active_unique")
+	removeCityOperationsSchema(t, db)
 	mustExec("ALTER TABLE gold_records DROP COLUMN operating")
 	mustExec("DELETE FROM schema_migrations")
 	mustExec("INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)", 2, openedAt)
