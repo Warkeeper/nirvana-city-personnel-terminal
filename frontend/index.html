@@ -1136,11 +1136,165 @@
         .dark .city-resident-stats span {
             border-bottom-color: rgba(215, 230, 255, .35);
         }
-        .company-card { margin-bottom:10px }
-        .company-card-header,.company-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
-        .company-card-header { justify-content:space-between }
-        .company-actions .el-button { margin:0 }
-        .company-account { margin:6px 0; font-size:13px }
+
+        /* ===== 城邦运营 ===== */
+        .company-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        .company-empty {
+            grid-column: 1 / -1;
+        }
+
+        .company-card .el-card__body {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            box-sizing: border-box;
+            height: 100%;
+            padding: 8px 12px;
+            overflow-wrap: anywhere;
+        }
+
+        .company-card-header,
+        .company-account {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: 8px;
+            line-height: 22px;
+        }
+
+        .company-title {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 4px 6px;
+            min-width: 0;
+        }
+
+        .company-title .el-tag {
+            max-width: 100%;
+            height: auto;
+            white-space: normal;
+        }
+
+        .company-balance {
+            flex: none;
+            font-size: 14px;
+        }
+
+        .company-account {
+            font-size: 13px;
+            line-height: 20px;
+            color: #606266;
+        }
+
+        .company-account .el-button {
+            padding: 0;
+            border: 0;
+            font: inherit;
+            color: #1672c4;
+        }
+
+        .company-account .company-no-members {
+            white-space: nowrap;
+        }
+
+        .company-account .el-button:hover,
+        .company-account .el-button:focus {
+            text-decoration: underline;
+        }
+
+        .company-actions {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr) .7fr;
+            gap: 8px;
+            max-width: 496px;
+            margin-top: auto;
+        }
+
+        .company-actions .el-button {
+            margin: 0;
+            padding-inline: 4px;
+        }
+
+        .company-members-dialog .el-dialog__header {
+            padding-right: 48px;
+            overflow-wrap: anywhere;
+        }
+
+        .company-members-dialog .el-dialog__body {
+            padding: 14px 20px 18px;
+        }
+
+        .dark .company-grid .el-card {
+            color: #eee;
+            border-color: #444;
+        }
+
+        .dark .company-account { color: #ccc; }
+        .dark .company-account .el-button,
+        .dark .company-members-dialog .el-button--text { color: #79b7ff; }
+
+        .dark .company-members-dialog .el-table__body tr:hover > td.el-table__cell {
+            background-color: #364151;
+        }
+
+        @media (max-width: 1439px) {
+            .company-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+
+        @media (max-width: 1023px) {
+            .company-grid { grid-template-columns: minmax(0, 1fr); }
+        }
+
+        @media (max-width: 760px) {
+            /* 表格改为逐人展示，时长和状态沿用原列标题。 */
+            .company-members-dialog .el-table__header-wrapper { display: none; }
+            .company-members-dialog .el-table__body,
+            .company-members-dialog tbody {
+                display: block;
+                max-width: 100%;
+            }
+
+            .company-members-dialog .el-table__row {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto;
+                background: transparent;
+                padding: 8px 0;
+                border-bottom: 1px solid rgba(144, 147, 153, .3);
+            }
+
+            .company-members-dialog td.el-table__cell {
+                grid-column: 1 / -1;
+                padding: 0;
+                border: 0;
+            }
+
+            .company-members-dialog td:first-child {
+                display: flex;
+                align-items: center;
+                grid-column: 1;
+                font-weight: 600;
+            }
+
+            .company-members-dialog td.member-actions {
+                grid-area: 1 / 2;
+            }
+
+            .company-members-dialog [data-label]::before {
+                content: attr(data-label);
+                margin-right: 10px;
+                opacity: .8;
+            }
+        }
+
+        @media (max-width: 520px) {
+            .company-actions { grid-template-columns: repeat(3, 1fr); }
+        }
     </style>
 </head>
 
@@ -1648,40 +1802,53 @@
             </div>
             <el-button id="company-config-action" v-show="!companiesCollapsed" size="small" icon="el-icon-plus" @click="openCompanyConfig()">配置城邦组织</el-button>
         </div>
-        <div id="company-panel-content" v-show="!companiesCollapsed">
-            <el-card v-if="!session.companies.length" shadow="never">尚未配置城邦组织</el-card>
+        <div id="company-panel-content" class="company-grid" v-show="!companiesCollapsed">
+            <el-card v-if="!session.companies.length" shadow="never" class="company-empty">尚未配置城邦组织</el-card>
             <el-card v-for="company in session.companies" :key="company.id" shadow="never" class="company-card">
                 <div class="company-card-header">
-                    <div>
+                    <div class="company-title">
                         <strong>{{ company.name }}</strong>
                         <el-tag v-if="company.department" size="mini" effect="plain">{{ company.department }}</el-tag>
                         <el-tag v-if="!company.enabled" size="mini" type="info">已停用</el-tag>
-                        <div class="company-account">{{ company.accountName }} #{{ company.accountCode }} · 余额 {{ company.balance }} 根</div>
                     </div>
-                    <div class="company-actions">
-                        <el-button size="mini" :disabled="needsImport || !company.enabled" @click="openCompanyMember(company)">登记成员</el-button>
-                        <el-button size="mini" type="success" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_income')">运营收入</el-button>
-                        <el-button size="mini" type="warning" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_expense')">运营支出</el-button>
-                        <el-button size="mini" type="primary" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_allocate')">运营拨付</el-button>
-                        <el-button size="mini" @click="openCompanyHistory(company)">场次历史</el-button>
-                        <el-button size="mini" @click="openCompanyConfig(company)">配置</el-button>
-                    </div>
+                    <strong class="company-balance">余额 {{ company.balance }} 根</strong>
                 </div>
-                <el-table v-if="company.members.length" :data="company.members" size="small">
-                    <el-table-column label="本场成员" min-width="140"><template slot-scope="s">{{ s.row.residentName }} #{{ s.row.residentCode }}</template></el-table-column>
-                    <el-table-column label="进城时间" min-width="155"><template slot-scope="s">{{ formatDateTime(s.row.enterAt) }}</template></el-table-column>
-                    <el-table-column label="进城时长"><template slot-scope="s">{{ companyHours(s.row.stayMinutes) }}</template></el-table-column>
-                    <el-table-column label="工作时长"><template slot-scope="s">{{ companyHours(s.row.workMinutes) }}</template></el-table-column>
-                    <el-table-column label="进城状态"><template slot-scope="s">{{ s.row.canceled ? '已取消' : '有效' }}</template></el-table-column>
-                    <el-table-column label="操作" width="110" v-if="company.enabled"><template slot-scope="s">
-                        <el-button type="text" @click="openCompanyMember(company,s.row)">修改</el-button>
-                        <el-button type="text" @click="removeCompanyMember(company,s.row)">撤销</el-button>
-                    </template></el-table-column>
-                </el-table>
-                <div v-else-if="!needsImport" class="company-account">本场暂无成员</div>
+                <div class="company-account">
+                    <span>{{ company.accountName }} #{{ company.accountCode }}</span>
+                    <el-button v-if="company.members.length" type="text" aria-haspopup="dialog"
+                               :aria-label="company.name + '，成员记录 ' + company.members.length + ' 条'"
+                               @click="openMemberList(company)">
+                        成员记录 {{ company.members.length }} 条 <i class="el-icon-arrow-right" aria-hidden="true"></i>
+                    </el-button>
+                    <span v-else-if="!needsImport" class="company-no-members">本场暂无成员</span>
+                </div>
+                <div class="company-actions">
+                    <el-button size="mini" :disabled="needsImport || !company.enabled" @click="openCompanyMember(company)">登记成员</el-button>
+                    <el-button size="mini" type="success" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_income')">运营收入</el-button>
+                    <el-button size="mini" type="warning" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_expense')">运营支出</el-button>
+                    <el-button size="mini" type="primary" plain :disabled="!company.enabled" @click="openCompanyGold(company,'operating_allocate')">运营拨付</el-button>
+                    <el-button size="mini" @click="openCompanyHistory(company)">场次历史</el-button>
+                    <el-button size="mini" @click="openCompanyConfig(company)">配置</el-button>
+                </div>
             </el-card>
         </div>
     </section>
+
+    <el-dialog :title="memberListCompany ? memberListCompany.name + ' · 本场成员' : '本场成员'"
+               :visible.sync="memberListVisible" @closed="memberListCompanyId = ''"
+               custom-class="company-members-dialog" width="min(880px, 96vw)">
+        <el-table v-if="memberListCompany" :data="memberListCompany.members" size="small" :max-height="420" empty-text="本场暂无成员">
+            <el-table-column label="本场成员" min-width="140"><template slot-scope="s">{{ s.row.residentName }} #{{ s.row.residentCode }}</template></el-table-column>
+            <el-table-column label="进城时间" min-width="155"><template slot-scope="s"><span :data-label="s.column.label">{{ formatDateTime(s.row.enterAt) }}</span></template></el-table-column>
+            <el-table-column label="进城时长"><template slot-scope="s"><span :data-label="s.column.label">{{ companyHours(s.row.stayMinutes) }}</span></template></el-table-column>
+            <el-table-column label="工作时长"><template slot-scope="s"><span :data-label="s.column.label">{{ companyHours(s.row.workMinutes) }}</span></template></el-table-column>
+            <el-table-column label="进城状态"><template slot-scope="s"><span :data-label="s.column.label">{{ s.row.canceled ? '已取消' : '有效' }}</span></template></el-table-column>
+            <el-table-column label="操作" width="110" class-name="member-actions" v-if="memberListCompany.enabled"><template slot-scope="s">
+                <el-button type="text" @click="openCompanyMember(memberListCompany,s.row)">修改</el-button>
+                <el-button type="text" @click="removeCompanyMember(memberListCompany,s.row)">撤销</el-button>
+            </template></el-table-column>
+        </el-table>
+    </el-dialog>
 
     <el-dialog :title="companyForm.id ? '城邦组织配置' : '配置城邦组织'" :visible.sync="companyConfigVisible" width="min(460px, 94vw)" :close-on-click-modal="false">
         <el-form label-position="top">

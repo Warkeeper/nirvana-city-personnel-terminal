@@ -151,6 +151,7 @@
             operateVisible: false,
             goldCompanyName: '', goldSubmitting:false, goldRequest:null,
             companyConfigVisible:false, companyForm:{}, companyAccounts:[], companySearchID:0, companySaving:false,
+            memberListVisible:false, memberListCompanyId:'',
             companyMemberVisible:false, memberForm:{}, companyCandidates:[],
             companyHistoryVisible:false, companyHistoryRows:[], companyHistorySession:'', historyCompanyName:'',
             transferVisible: false,
@@ -326,6 +327,7 @@
             latestOperationTimeText() { return this.session.latestOperation?.time || '暂无' },
             latestOperationContentText() { return this.session.latestOperation?.content || '暂无' },
             companyHistorySessions() { return [...new Set(this.companyHistoryRows.map(m => m.sessionOpenedAt))] },
+            memberListCompany() { return this.session.companies.find(c => c.id === this.memberListCompanyId) },
             selectedCompanyTraveler() { return this.companyCandidates.find(p => p.travelId===this.memberForm.travelId) },
             needsImport() { return !this.session.currentSession },
             identityDepartmentOptions() {
@@ -1232,6 +1234,10 @@
                     this.companyConfigVisible = false
                 } catch (err) { this.$message.error(err.message) }
                 finally { this.companySaving = false }
+            },
+            openMemberList(company) {
+                this.memberListCompanyId = company.id
+                this.memberListVisible = true
             },
             async openCompanyMember(c, m) {
                 try {
