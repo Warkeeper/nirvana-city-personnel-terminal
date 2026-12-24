@@ -68,6 +68,34 @@
     }
 
     const basePath = detectBasePath()
+    const minuteMs = 60 * 1000
+    const internshipLimit = 15
+    const reminderInterval = 5
+    const reminderStorageKey = 'ncpt-internship-reminders:' + basePath
+
+    // Keep only the latest round per visit and identity change, including across reloads.
+    let reminderHistory = {session: null, rounds: {}}
+    function readReminderHistory(session) {
+        if (reminderHistory.session !== session) reminderHistory = {session, rounds: {}}
+        try {
+            const saved = JSON.parse(localStorage.getItem(reminderStorageKey))
+            if (saved?.session === session && saved?.rounds) {
+                for (const [key, round] of Object.entries(saved.rounds)) {
+                    if (Number.isInteger(round) && round > (reminderHistory.rounds[key] ?? -1)) {
+                        reminderHistory.rounds[key] = round
+                    }
+                }
+            }
+        } catch (err) { /* Storage may be unavailable in a private browser. */ }
+        return reminderHistory.rounds
+    }
+
+    function markReminded(waits) {
+        for (const wait of waits) reminderHistory.rounds[wait.key] = wait.round
+        try {
+            localStorage.setItem(reminderStorageKey, JSON.stringify(reminderHistory))
+        } catch (err) { /* In-memory history still prevents duplicates on this page. */ }
+    }
 
     function appPath(path) {
         if (!path || path[0] !== '/') return path
@@ -97,11 +125,14 @@
             cardStyle: {type: Object, default: () => ({})},
             displayName: {type: String, default: ''},
             leaveTimeLabel: {type: String, default: ''},
+            internshipWait: Object,
             showClose: {type: Boolean, default: false},
             outOfCityUpdating: {type: Boolean, default: false}
         },
         template: `
-            <div class="resident-card" :style="cardStyle" @contextmenu.prevent="$emit('summary', role)">
+            <div class="resident-card" :class="{'internship-overdue': internshipWait?.overdue}"
+                 :style="internshipWait?.overdue ? {'--leave-color': cardStyle.backgroundColor} : cardStyle"
+                 @contextmenu.prevent="$emit('summary', role)">
                 <div class="resident-title">
                     <strong class="resident-name-edit">
                         <span class="resident-name-text" title="点击编辑资料和备注" @click.stop="$emit('profile', role)">{{ displayName }}</span>
@@ -132,7 +163,10 @@
                     <span class="meta-link" @click.stop="$emit('identity', role)">{{ role.identityCurrent || '未设置' }}</span>
                 </div>
                 <div class="resident-meta-line">
-                    <span class="meta-link" @click.stop="$emit('time', role)">{{ leaveTimeLabel }}</span>
+                    <span class="meta-link leave-time" @click.stop="$emit('time', role)">{{ leaveTimeLabel }}</span>
+                </div>
+                <div v-if="internshipWait" class="resident-meta-line internship-wait">
+                    已 {{ internshipWait.minutes }} 分钟无归属部门
                 </div>
             </div>
         `
@@ -245,6 +279,9 @@
             npcNewBalance: 0,
             nowTimestamp: Date.now(),
             nowTicker: null,
+            serverOffset: 0,
+            internshipAlerts: [],
+            internshipAlertVisible: false,
             identityDepartment: '城防部',
             identityCustomDepartment: '',
             identityStage: '实习中',
@@ -279,6 +316,30 @@
             records() { return this.session.records || [] },
             players() { return this.roles.filter(r => r.type === 'player') },
             npcs() { return this.roles.filter(r => r.type === 'npc') },
+            internshipWaits() {
+                const waits = {}
+                for (const role of this.players) {
+                    if (!role.travelId || role.outOfCity) continue
+                    const latest = role.identityHistoryItems?.[0]
+                    if (!latest) continue
+                    const current = this.parseIdentityText(role.identityCurrent)
+                    if (current.stage !== '实习完成') continue
+                    // A deleted or unrelated history entry cannot establish the current start time.
+                    const recorded = this.parseIdentityText(latest.identity)
+                    if (recorded.department !== current.department || recorded.stage !== current.stage) continue
+                    const start = Date.parse(latest.occurredAt)
+                    const leave = Date.parse(role.leaveTime)
+                    if (!(Date.parse(role.enterTime) <= start && start <= this.nowTimestamp && this.nowTimestamp < leave)) continue
+                    const minutes = Math.floor((this.nowTimestamp - start) / minuteMs)
+                    waits[role.travelId] = {
+                        role, start, leave, minutes,
+                        key: `${role.travelId}:${latest.id}:${start}`,
+                        overdue: minutes >= internshipLimit,
+                        round: Math.floor((minutes - internshipLimit) / reminderInterval)
+                    }
+                }
+                return waits
+            },
             sortedPlayers() {
                 const getLeaveAt = (player) => {
                     const time = new Date(player.leaveTime).getTime()
@@ -405,7 +466,7 @@
                     headers['X-NCFMS-CSRF'] = this.csrfToken
                     headers['Idempotency-Key'] = options.idempotencyKey || this.idempotencyKey()
                 }
-                const response = await fetch(appPath(path), {method, headers, body})
+                const response = await fetch(appPath(path), {method, headers, body, cache: options.cache})
                 const contentType = response.headers.get('content-type') || ''
                 const data = contentType.includes('application/json') ? await response.json() : await response.text()
                 if (!response.ok) {
@@ -416,16 +477,22 @@
                 }
                 return data
             },
-            applyState(data) {
+            applyState(data, keepTheme = false) {
                 if (!data) return
                 if (data.csrfToken) this.csrfToken = data.csrfToken
                 if (data.operatingDepartments) this.operatingDepartments = data.operatingDepartments
                 if (data.session) {
                     this.session = Object.assign(createDefaultSession(), data.session)
-                    this.theme = this.session.theme || this.theme || 'light'
+                    if (!keepTheme) this.theme = this.session.theme || this.theme || 'light'
                 }
                 this.serverStats = data.stats || this.serverStats
                 this.refreshSelectedRoles()
+                if (data.session) {
+                    this._retryInternshipCheck = false
+                    const serverTime = Date.parse(data.serverTime)
+                    if (Number.isFinite(serverTime)) this.serverOffset = serverTime - Date.now()
+                    this.updateInternshipClock(true)
+                }
             },
             refreshSelectedRoles() {
                 if (this.currentRole) {
@@ -445,9 +512,57 @@
                     if (next) this.maintenanceSelectedRole = next
                 }
             },
-            async refresh() {
-                const data = await this.api('/api/v1/bootstrap')
-                this.applyState(data)
+            async refresh(keepTheme = false) {
+                const previous = this.session
+                const data = await this.api('/api/v1/bootstrap', {cache: 'no-store'})
+                // A write completed while the reminder check was in flight.
+                if (this.session !== previous || this._isDestroyed) return
+                if (!data?.session) throw new Error('未获取到本场居民数据')
+                this.applyState(data, keepTheme)
+            },
+            async checkInternshipState() {
+                if (document.hidden || this._checkingInternships) return
+                this._checkingInternships = true
+                try {
+                    await this.refresh(true)
+                } catch (err) {
+                    // A failed visibility refresh may have missed a new internship.
+                    this._retryInternshipCheck = true
+                    console.warn('暂时无法核实实习状态，将重试', err)
+                } finally {
+                    this._checkingInternships = false
+                }
+            },
+            updateInternshipClock(fresh = false) {
+                clearTimeout(this.nowTicker)
+                this.nowTimestamp = Date.now() + this.serverOffset
+                const waits = Object.values(this.internshipWaits)
+                // Share one timer with the existing departure clock. Wake at exact minute
+                // boundaries even when a resident finished between two 30-second ticks.
+                let delay = 30000
+                for (const wait of waits) {
+                    const nextMinute = wait.start + (wait.minutes + 1) * minuteMs
+                    delay = Math.min(delay, nextMinute - this.nowTimestamp, wait.leave - this.nowTimestamp)
+                }
+                this.nowTicker = setTimeout(this.updateInternshipClock, delay)
+
+                const overdue = waits.filter(wait => wait.overdue)
+                const active = new Set(this.internshipAlertVisible ? this.internshipAlerts.map(wait => wait.key) : [])
+                if (!document.hidden && (overdue.length || this._retryInternshipCheck)) {
+                    const rounds = readReminderHistory(this.session.sessionStartedAt)
+                    const due = overdue.filter(wait => wait.round > (rounds[wait.key] ?? -1))
+                    if (this._retryInternshipCheck || (due.length && !fresh)) {
+                        this.checkInternshipState()
+                    } else if (due.length) {
+                        markReminded(due)
+                        due.forEach(wait => active.add(wait.key))
+                    }
+                }
+
+                // Keep the last rows during the close animation instead of flashing "0 位居民".
+                const rows = overdue.filter(wait => active.has(wait.key))
+                this.internshipAlertVisible = rows.length > 0
+                if (rows.length) this.internshipAlerts = rows.sort((a, b) => a.start - b.start)
             },
             async write(path, body, options = {}) {
                 const data = await this.api(path, Object.assign({}, options, {method: options.method || 'POST', body}))
@@ -1513,15 +1628,18 @@
             }
         },
         async mounted() {
+            document.addEventListener('visibilitychange', this.checkInternshipState)
             try {
                 await this.load()
             } catch (err) {
                 this.$message.error(`加载本地 SQLite 数据失败：${err.message || err}`)
+                this.nowTicker = setTimeout(this.updateInternshipClock, 30000)
+                this._retryInternshipCheck = true
             }
-            this.nowTicker = setInterval(() => { this.nowTimestamp = Date.now() }, 30000)
         },
         beforeDestroy() {
-            if (this.nowTicker) clearInterval(this.nowTicker)
+            clearTimeout(this.nowTicker)
+            document.removeEventListener('visibilitychange', this.checkInternshipState)
         }
     })
 })()

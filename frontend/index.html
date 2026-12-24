@@ -961,6 +961,89 @@
             font-size: 14px;
         }
 
+        .internship-wait {
+            border-top: 1px solid currentColor;
+            padding-top: 5px;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .resident-card.internship-overdue {
+            background-color: #58249a;
+            color: white;
+            box-shadow: 0 0 0 2px #c6a3ff, 0 4px 12px rgba(65, 22, 112, .2);
+        }
+
+        .internship-overdue .leave-time::before {
+            content: "";
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            margin-right: 6px;
+            border: 1px solid white;
+            border-radius: 50%;
+            background-color: var(--leave-color);
+        }
+
+        .internship-alert-dialog.el-dialog {
+            max-width: calc(100% - 28px);
+            border-radius: 12px;
+            overflow: hidden;
+        }
+
+        .internship-alert-dialog .el-dialog__header {
+            background: #58249a;
+            padding: 18px 22px;
+        }
+
+        .internship-alert-title {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 18px;
+            line-height: 1.45;
+            color: white;
+        }
+
+        .internship-alert-title i {
+            color: #ffda73;
+            font-size: 26px;
+        }
+
+        .internship-alert-dialog .el-dialog__body {
+            padding: 18px 22px 8px;
+            line-height: 1.6;
+        }
+
+        .internship-alert-list {
+            margin: 12px 0;
+            padding: 0;
+            max-height: 40vh;
+            overflow-y: auto;
+        }
+
+        .internship-alert-list li {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px 12px;
+            flex-wrap: wrap;
+            padding: 10px 12px;
+            background: #f5efff;
+            color: #351859;
+            border-radius: 6px;
+            overflow-wrap: anywhere;
+        }
+
+        .internship-alert-list li + li { margin-top: 6px; }
+        .internship-alert-list strong { color: #a32326; }
+        .internship-alert-dialog .el-button--primary {
+            background: #58249a;
+            border-color: #58249a;
+        }
+        .internship-alert-dialog .el-button--primary:hover,
+        .internship-alert-dialog .el-button--primary:focus { background: #7037bb; }
+
         .npc-group {
             flex: 0 1 var(--npc-group-width, var(--npc-card-max-width));
             max-width: 100%;
@@ -1720,6 +1803,7 @@
                             :key="r.travelId ? `player-${r.travelId}` : `player-${r.code}`"
                             :role="r"
                             :card-style="getResidentCardStyle(r)"
+                            :internship-wait="internshipWaits[r.travelId]"
                             :display-name="displayResidentName(r.name)"
                             :leave-time-label="getLeaveTimeLabel(r)"
                             :show-close="true"
@@ -1748,6 +1832,7 @@
                 v-if="playerProfileRole"
                 :role="playerProfileRole"
                 :card-style="getResidentCardStyle(playerProfileRole)"
+                :internship-wait="internshipWaits[playerProfileRole.travelId]"
                 :display-name="displayResidentName(playerProfileRole.name)"
                 :leave-time-label="getLeaveTimeLabel(playerProfileRole)"
                 :out-of-city-updating="isOutOfCityUpdating(playerProfileRole.travelId)"
@@ -1758,6 +1843,30 @@
                 @summary="openSummary"
                 @out-of-city-change="setTravelOutOfCity"
         ></player-resident-card>
+    </el-dialog>
+
+    <el-dialog
+            :visible.sync="internshipAlertVisible"
+            :title="'请尽快为 ' + internshipAlerts.length + ' 位居民安排下一次实习'"
+            custom-class="internship-alert-dialog"
+            width="480px"
+            :close-on-click-modal="false"
+            :show-close="false"
+            @closed="internshipAlerts = []"
+    >
+        <strong slot="title" class="internship-alert-title">
+            <i class="el-icon-warning" aria-hidden="true"></i>
+            请尽快为 {{ internshipAlerts.length }} 位居民安排下一次实习
+        </strong>
+        以下居民完成实习后，已长时间无归属部门。
+        <ul class="internship-alert-list" aria-live="polite">
+            <li v-for="wait in internshipAlerts" :key="wait.key">
+                <span>{{ displayResidentName(wait.role.name) }}（#{{ wait.role.code }}）</span>
+                <strong>已等待 {{ wait.minutes }} 分钟</strong>
+            </li>
+        </ul>
+        请联系居民，确认下一步实习安排。
+        <el-button slot="footer" type="primary" @click="internshipAlertVisible = false">我知道了</el-button>
     </el-dialog>
 
     <el-dialog
