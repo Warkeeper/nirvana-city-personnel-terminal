@@ -126,6 +126,7 @@
             displayName: {type: String, default: ''},
             leaveTimeLabel: {type: String, default: ''},
             internshipWait: Object,
+            salaryPaid: {type: Boolean, default: null},
             showClose: {type: Boolean, default: false},
             outOfCityUpdating: {type: Boolean, default: false}
         },
@@ -161,6 +162,9 @@
                 </div>
                 <div class="resident-meta-line">
                     <span class="meta-link" @click.stop="$emit('identity', role)">{{ role.identityCurrent || '未设置' }}</span>
+                    <span v-if="salaryPaid !== null" class="resident-salary" :class="{paid: salaryPaid}">
+                        {{ salaryPaid ? '已发工资' : '未发工资' }}
+                    </span>
                 </div>
                 <div class="resident-meta-line">
                     <span class="meta-link leave-time" @click.stop="$emit('time', role)">{{ leaveTimeLabel }}</span>
@@ -222,6 +226,7 @@
             ledgerRequestID: 0,
             ledgerDatePickerOptions,
             openCityVisible: false,
+            citySubmitting: false,
             openCityOperator: '',
             openCityDate: '',
             openCityTimeMode: '14:30',
@@ -316,6 +321,29 @@
             records() { return this.session.records || [] },
             players() { return this.roles.filter(r => r.type === 'player') },
             npcs() { return this.roles.filter(r => r.type === 'npc') },
+            salaryPaidByCode() {
+                const paid = new Map()
+                for (const role of this.players) {
+                    if (this.parseIdentityText(role.identityCurrent).stage === '正式员工') {
+                        paid.set(this.normalizeResidentCode(role.code), false)
+                    }
+                }
+                // The server scopes records to the opening time, including earlier visits in this session.
+                for (const record of this.records) {
+                    if (record.voided || (record.typeCode !== 'in' && record.typeCode !== 'allocate')) continue
+                    if (!record.remark?.includes('工资')) continue
+                    const code = this.normalizeResidentCode(record.code)
+                    if (paid.has(code)) paid.set(code, true)
+                }
+                return paid
+            },
+            unpaidSalaryCount() {
+                let count = 0
+                for (const paid of this.salaryPaidByCode.values()) {
+                    if (!paid) count++
+                }
+                return count
+            },
             internshipWaits() {
                 const waits = {}
                 for (const role of this.players) {
@@ -978,34 +1006,56 @@
                 this.openCityCustomTime = ''
                 this.openCityVisible = true
             },
-            async submitOpenCity() {
+            submitOpenCity() {
                 const operator = String(this.openCityOperator || '').trim()
                 if (!operator) return this.$message.warning('操作员不能为空')
                 if (!this.openCityDate) return this.$message.warning('请选择开城日期')
                 const time = this.getSelectedOpenCityTime()
                 if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return this.$message.warning('请输入有效开城时间')
-                try {
-                    await this.write('/api/v1/city/open', {operator, openedAt: this.buildOpenCityOpenedAt()})
-                    this.openCityVisible = false
-                    this.$message.success('开城完成')
-                } catch (err) {
-                    this.$message.error(err.message || err)
-                }
+                return this.changeCitySession({operator, openedAt: this.buildOpenCityOpenedAt()})
             },
-            async closeCity() {
+            closeCity() {
                 if (this.needsImport) return this.$message.warning('当前尚未开城，无需闭城。')
+                return this.changeCitySession()
+            },
+            async changeCitySession(nextSession = null) {
+                if (this.citySubmitting) return
+                this.citySubmitting = true
                 try {
-                    await this.$confirm('确认闭城吗？闭城会记录关城时间，并清空当前“城邦居民”面板；进出城记录仍会保留在导出账本中。', '闭城', {
-                        confirmButtonText: '闭城',
-                        cancelButtonText: '取消',
-                        type: 'warning',
-                        distinguishCancelAndClose: true
-                    })
-                    await this.write('/api/v1/city/close', {})
-                    this.$message.success('闭城完成')
+                    const warning = await this.salaryWarning()
+                    if (!nextSession && this.needsImport) return this.$message.warning('当前尚未开城，无需闭城。')
+                    if (!nextSession || warning) {
+                        const question = nextSession ? '仍要结束本场并开下一场吗？' : warning ? '仍要闭城吗？' : '确认闭城吗？'
+                        const detail = nextSession ? '' : '闭城会记录关城时间，并清空当前“城邦居民”面板；进出城记录仍会保留在导出账本中。'
+                        await this.$confirm(warning + question + detail, nextSession ? '开城' : '闭城', {
+                            confirmButtonText: warning ? '确认' : '闭城',
+                            cancelButtonText: '取消',
+                            type: 'warning',
+                            distinguishCancelAndClose: true
+                        })
+                    }
+                    if (nextSession) {
+                        await this.write('/api/v1/city/open', nextSession)
+                        this.openCityVisible = false
+                        this.$message.success('开城完成')
+                    } else {
+                        await this.write('/api/v1/city/close', {})
+                        this.$message.success('闭城完成')
+                    }
                 } catch (err) {
                     if (err !== 'cancel' && err !== 'close') this.$message.error(err.message || err)
+                } finally {
+                    this.citySubmitting = false
                 }
+            },
+            async salaryWarning() {
+                try {
+                    await this.refresh(true)
+                } catch {
+                    return '暂时无法核实本场发薪状态，'
+                }
+                const count = this.unpaidSalaryCount
+                return count ? `还有 ${count} 位正式员工未查到本场工资流水，` : ''
             },
             openAdd() {
                 if (this.needsImport) return this.$message.warning('请先开城，再执行该操作。')

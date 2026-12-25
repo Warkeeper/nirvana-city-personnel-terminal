@@ -885,6 +885,29 @@
             opacity: .88;
         }
 
+        .resident-salary {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            margin-left: 6px;
+            white-space: nowrap;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        .resident-salary::before {
+            content: "";
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: #d6192e;
+            box-shadow: 0 0 0 1px white;
+        }
+
+        .resident-salary.paid::before {
+            background: #07823e;
+        }
+
         .resident-name-text,
         .resident-meta-line .meta-link {
             border-radius: 4px;
@@ -1416,10 +1439,10 @@
                     size="small">
             </el-switch>
 
-            <el-button size="small" type="warning" @click="openCity">
+            <el-button size="small" type="warning" :disabled="citySubmitting" @click="openCity">
                 🏁 开城
             </el-button>
-            <el-button size="small" type="danger" @click="closeCity">
+            <el-button size="small" type="danger" :disabled="citySubmitting" @click="closeCity">
                 🛑 闭城
             </el-button>
             <el-button size="small" type="info" icon="el-icon-s-order" @click="openCityLedger">城邦流水查询</el-button>
@@ -1445,8 +1468,10 @@
             width="440px"
             custom-class="open-city-dialog"
             :close-on-click-modal="false"
+            :close-on-press-escape="!citySubmitting"
+            :show-close="!citySubmitting"
     >
-        <el-form label-position="top" class="open-city-form">
+        <el-form label-position="top" class="open-city-form" :disabled="citySubmitting">
             <el-form-item label="操作员">
                 <el-input
                         v-model.trim="openCityOperator"
@@ -1484,8 +1509,8 @@
             </el-form-item>
         </el-form>
         <span slot="footer" class="dialog-footer">
-            <el-button @click="openCityVisible=false">取 消</el-button>
-            <el-button type="primary" @click="submitOpenCity">开 城</el-button>
+            <el-button :disabled="citySubmitting" @click="openCityVisible=false">取 消</el-button>
+            <el-button type="primary" :loading="citySubmitting" @click="submitOpenCity">开 城</el-button>
         </span>
     </el-dialog>
 
@@ -1804,6 +1829,7 @@
                             :role="r"
                             :card-style="getResidentCardStyle(r)"
                             :internship-wait="internshipWaits[r.travelId]"
+                            :salary-paid="salaryPaidByCode.get(normalizeResidentCode(r.code))"
                             :display-name="displayResidentName(r.name)"
                             :leave-time-label="getLeaveTimeLabel(r)"
                             :show-close="true"
@@ -1833,6 +1859,7 @@
                 :role="playerProfileRole"
                 :card-style="getResidentCardStyle(playerProfileRole)"
                 :internship-wait="internshipWaits[playerProfileRole.travelId]"
+                :salary-paid="salaryPaidByCode.get(normalizeResidentCode(playerProfileRole.code))"
                 :display-name="displayResidentName(playerProfileRole.name)"
                 :leave-time-label="getLeaveTimeLabel(playerProfileRole)"
                 :out-of-city-updating="isOutOfCityUpdating(playerProfileRole.travelId)"
